@@ -9,7 +9,7 @@
 # Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                                                    # 3 x 256K window + 8.8 GiB prompt cache, int8 KV, DFlash2
+#   ./start.sh                                                    # 8 x 256K window + ~8.6 GiB prompt cache, int8 KV, DFlash2
 #   ./start.sh restart                                            # stop, then start again (new args validated before stopping)
 #   PARALLEL=8 CONTEXT=131072 ./start.sh restart                  # 8 x 128K subagent swarm, int8 KV
 #   DRAFTS=0 ./start.sh restart                                   # disable drafting (--no-drafts)
@@ -20,7 +20,7 @@
 #            DRAFTS, TEMPERATURE, TOP_P, TOP_K, VISION, PROMPT_CACHE_GIB, SERVED_NAME, HOST, PORT
 #   files    MODEL_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, SM, ZIG_CPU, ZIG_VERSION, CONTAINER_NAME
-#   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
+#   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, CUDA_DEVICE_ORDER, MEM_NEED_GIB, MEM_CHECK=0
 #   engine   TENSORFOLD_*, TF_INKLING2_*, TF_FLASHNEXT_*, TF_FITQ_*, TF_QMMF_*, TF_REASONING_*,
 #            TF_TOOL_CALL_* pass into the container (TENSORFOLD_API_KEY by name only)
 set -euo pipefail
@@ -189,6 +189,7 @@ log "tensorfold-native serve $MODEL_MOUNT --name $SERVED_NAME --host $HOST --por
 here_cmd=(docker run -d --name "$CONTAINER_NAME"
           --gpus "device=${GPU_ID}" --ipc=host --network host
           --ulimit memlock=-1 --ulimit stack=67108864
+          -e "CUDA_DEVICE_ORDER=$CUDA_DEVICE_ORDER"
           ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${KEY_ARGS[@]+"${KEY_ARGS[@]}"}
           -v "$MODEL_DIR":"$MODEL_MOUNT":ro
           ${DRAFT_MOUNT[@]+"${DRAFT_MOUNT[@]}"}
@@ -259,7 +260,8 @@ else
   fail "the smoke test request failed; the server is still running"
 fi
 
-IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+IP=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+[[ -n "$IP" ]] || IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
 printf '\n%s  ✔ %s is now LIVE! on port %s%s\n\n' "$G" "$SERVED" "$PORT" "$R"
 cat <<EOF
