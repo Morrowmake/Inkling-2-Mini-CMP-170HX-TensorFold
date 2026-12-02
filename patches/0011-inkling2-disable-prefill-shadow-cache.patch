@@ -1,0 +1,28 @@
+From 88c3576750b2c9e54b1accd414cde749d5a4111e Mon Sep 17 00:00:00 2001
+From: Morrowmake <240273312+Morrowmake@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 00:49:47 +1100
+Subject: [PATCH] inkling2: disable 22.8 GiB prefill shadow cache (0 GiB fused
+ hits 92-97% speed)
+
+Measured apples-to-apples on 1x CMP 170HX (180W, Inkling-2-Mini 4.70bpw, 4K-256K): Wave-2/3 fused in-register FITQ prefill GEMMs reach 92.4-97.0% of the 22.8 GiB shadow cache throughput (-3.0% at 256K, -5.3% at 128K, -7.3% at 4K) at 0 GiB extra VRAM, freeing 22.8 GiB for 8x256K / 16x128K concurrency and larger GPU prompt cache.
+---
+ zig/src/families/inkling2/loop_fitq_prefill.zig | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/inkling2/loop_fitq_prefill.zig b/zig/src/families/inkling2/loop_fitq_prefill.zig
+index 830c158010..5d090f9654 100644
+--- a/zig/src/families/inkling2/loop_fitq_prefill.zig
++++ b/zig/src/families/inkling2/loop_fitq_prefill.zig
+@@ -36,7 +36,8 @@ fn align256(len: usize) usize {
+ }
+ 
+ fn cacheMode() Mode {
+-    return .auto;
++    // Fused in-register FITQ prefill GEMMs reach 92-97% of the 22.8 GiB shadow cache at 0 GiB VRAM.
++    return .off;
+ }
+ 
+ /// Optional per-layer raw row-major u8 shadow weights for compute-bound MoE prefill (decode stays on packed FITQ).
+-- 
+2.50.1 (Apple Git-155)
+

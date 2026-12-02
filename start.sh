@@ -208,7 +208,7 @@ if [[ "${FOREGROUND:-0}" == 1 ]]; then
   exit "$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME" 2>/dev/null || echo 1)"
 fi
 
-step 4 "Loading: ~$WEIGHTS_GIB GiB of weights/IMMA cache and $(drafts_label) drafter"
+step 4 "Loading: ~$WEIGHTS_GIB GiB of weights and $(drafts_label) drafter"
 NOISE='^\s*$|^=+$|^NVIDIA Release|Copyright|All rights reserved|Container image|^\[tensorfold\] [^ ]+ "GET /(health|v1/models|models|metrics|stats|slots)[ ?]'
 docker logs -f "$CONTAINER_NAME" > >(grep --line-buffered -v -E "$NOISE" | sed -u "s/^/  ${D}│${R} /") 2>&1 &
 LOGS_PID=$!

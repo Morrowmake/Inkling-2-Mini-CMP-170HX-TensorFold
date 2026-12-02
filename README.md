@@ -28,9 +28,9 @@ cd Inkling-2-Mini-CMP-170HX-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:420bd93-sm80` from pinned upstream TensorFold (`420bd93fbec9b019e5c3b3f3b317e9169892e963`) + `patches/0001`–`0010` using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:420bd93-sm80` from pinned upstream TensorFold (`420bd93fbec9b019e5c3b3f3b317e9169892e963`) + `patches/0001`–`0011` using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set) and verify `FITQ` magic bytes and pinned SHA-256 checksums.
-3. Validate serving flags, launch the container on `GPU 0` (`3 × 256K` context, `int8` KV, `8.8 GiB` GPU prompt cache, `24/24` IMMA prefill cache, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
+3. Validate serving flags, launch the container on `GPU 0` (`8 × 256K` context, `int8` KV, `~8.6 GiB` GPU prompt cache, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
 Stop cleanly with `./stop.sh`. Preview the Docker command without launching via `DRY_RUN=1 ./start.sh`.
 
@@ -57,13 +57,14 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 
 ## Presets & VRAM Sizing (`64 GB` HBM)
 
-On a `64 GB` CMP 170HX, TensorFold allocates `23.3 GiB` (`24 / 24` layers) for the persistent `u8 IMMA` prefill cache alongside the `14.81 GiB` target weights, `0.48 GiB` DFlash2 drafter, and runtime scratch, and scales the prefill cache down to `12 / 24` core layers (`11.4 GiB`) when larger KV pools are requested. TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and assigns all remaining VRAM to the GPU prompt cache.
+On a `64 GB` CMP 170HX, the `14.81 GiB` target weights, `0.48 GiB` DFlash2 drafter, and runtime scratch leave `~41 GiB` of HBM for KV cache and prefix caching (fused in-register FITQ prefill GEMMs use `0 GiB` of shadow weight cache). TensorFold pre-allocates `PARALLEL × CONTEXT` upfront and assigns remaining VRAM to the GPU prompt cache.
 
 | Preset | Command | Active Streams (`PARALLEL × CONTEXT`) | Leftover GPU Prompt Cache |
 |---|---|---|---:|
-| **`3 × 256K` `int8` KV *(default)*** | `./start.sh` | `3 × 256K` (`4.60 GiB`/stream, `24/24` IMMA cache) | `8.8 GiB` |
-| **`2 × 256K` `int8` KV** | `PARALLEL=2 CONTEXT=262144 ./start.sh restart` | `2 × 256K` (`4.60 GiB`/stream, `24/24` IMMA cache) | `~13.4 GiB` |
-| **`8 × 128K` `int8` KV** | `PARALLEL=8 CONTEXT=131072 ./start.sh restart` | `8 × 128K` (`~2.5 GiB`/stream, `24/24` IMMA cache) | `2.2 GiB` |
+| **`8 × 256K` `int8` KV *(default)*** | `./start.sh` | `8 × 256K` (`4.60 GiB`/stream, `2.1M` total KV tokens) | `~8.6 GiB` |
+| **`6 × 256K` `int8` KV** | `PARALLEL=6 CONTEXT=262144 ./start.sh restart` | `6 × 256K` (`4.60 GiB`/stream) | `16.0 GiB` |
+| **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.57 GiB`/stream) | `~4.5 GiB` |
+| **`8 × 128K` `int8` KV** | `PARALLEL=8 CONTEXT=131072 ./start.sh restart` | `8 × 128K` (`2.57 GiB`/stream) | `16.0 GiB` |
 
 ---
 
@@ -82,19 +83,19 @@ On a `64 GB` CMP 170HX, TensorFold allocates `23.3 GiB` (`24 / 24` layers) for t
 
 ## Performance (`1× CMP 170HX`, `64 GB`, `250 W` Stock, `4.70 bpw`, `--kv-cache int8`, DFlash2)
 
-### `sparkDash PrefillBench` (`4K–256K`, `--context 266240 --parallel 1`, `16.0 GiB` prompt cache, `24/24` IMMA cache)
+### `sparkDash PrefillBench` (`4K–256K`, `--context 266240 --parallel 1`, `20.3 GiB` prompt cache)
 
 | Context | Actual Prompt Tokens | Prefill Speed (tok/s) | Median TTFT |
 |---|---:|---:|---:|
-| `4K` | `4,128` | `10,976.9` | `0.43 s` |
-| `8K` | `8,222` | `10,503.0` | `0.84 s` |
-| `16K` | `16,414` | `10,213.8` | `1.66 s` |
-| `32K` | `32,798` | `9,316.1` | `3.58 s` |
-| `64K` | `65,566` | `7,817.9` | `8.44 s` |
-| `128K` | `131,105` | `5,898.3` | `22.28 s` |
-| `256K` | `262,174` | `3,956.1` | `66.33 s` |
+| `4K` | `4,129` | `10,399.5` | `0.45 s` |
+| `8K` | `8,223` | `9,888.9` | `0.89 s` |
+| `16K` | `16,417` | `9,616.9` | `1.76 s` |
+| `32K` | `32,801` | `8,791.2` | `3.79 s` |
+| `64K` | `65,568` | `7,437.8` | `8.87 s` |
+| `128K` | `131,106` | `5,687.1` | `23.11 s` |
+| `256K` | `262,177` | `3,893.6` | `67.39 s` |
 
-### `sparkDash DecodeBench` (`C1–C8` at `128K`, `--context 131072 --parallel 8 --thinking-budget 1 --top-k 20`, `24/24` IMMA cache)
+### `sparkDash DecodeBench` (`C1–C8` at `128K`, `--context 131072 --parallel 8 --thinking-budget 1 --top-k 20`)
 `45 / 45` streams OK (`0` failures; `100%` direct content on first token):
 
 | Concurrency | Prose — Aggregate *(Mean / user)* | Code — Aggregate *(Mean / user)* | Structured — Aggregate *(Mean / user)* |
@@ -106,7 +107,7 @@ On a `64 GB` CMP 170HX, TensorFold allocates `23.3 GiB` (`24 / 24` layers) for t
 
 ### Checks & Reference Measurements
 - **Same-engine batch speed vs `TFQ3` (`--no-drafts`):** `530–562 tok/s` (FITQ `4.70 bpw`) vs `58–135 tok/s` (`TFQ3`) — `4.0×–9.2×` faster.
-- **Power-capped `180 W` reference:** `2K / 16K / 32K / 128K` prefill `9,240 / 8,613 / 7,988 / 5,489 tok/s`; DFlash2 decode (`1u / 4u / 8u / 16u`) `274.1 / 519.3 / 738.8 / 837.0 tok/s`.
+- **Power-capped `180 W` reference:** `4K / 16K / 32K / 128K / 256K` prefill `8,226 / 7,779 / 7,230 / 4,817 / 3,315 tok/s`; DFlash2 decode (`1u / 4u / 8u / 16u`) `274.1 / 519.3 / 738.8 / 837.0 tok/s`.
 - **Long-context verification:** `8 / 8` Needle-in-a-Haystack PASS across `64K` and `200K` in both `BF16` and `--kv-cache int8`. At `204K` context with DFlash2, cached multi-turn TTFT is `268.8–288.0 ms` with `206.8 tok/s` decode and `6 / 6` turns (`1,320 / 1,320` tokens) bit-identical (`OFF` vs DFlash2).
 - **Parity & shutdown:** `16 / 16` greedy replies bit-identical (`OFF 1u == OFF 16u == DFlash2 1u` and `250 W == 180 W`); `10 / 10` clean `SIGTERM` exits (`rc=0`).
 
@@ -120,7 +121,7 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 |---|---|---|
 | `GPU_ID` | `0` | Host GPU index passed to Docker `--gpus device=$GPU_ID` |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | Listen address and port |
-| `CONTEXT` / `PARALLEL` | `262144` / `3` | Window length and concurrent stream slots |
+| `CONTEXT` / `PARALLEL` | `262144` / `8` | Window length and concurrent stream slots |
 | `KV_DTYPE` | `int8` | Global KV cache precision (`int8` or `bf16`) |
 | `DRAFTS` | `1` | `1` enables DFlash2 (`--drafter`), `0` passes `--no-drafts` |
 | `THINKING` / `REASONING_EFFORT` | `1` / *(unset)* | Thinking mode toggle and effort override |
@@ -139,5 +140,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — `0001`–`0007` bit-exact upstream patches + `0008`–`0010` FITQ, `--kv-cache int8`, and gated kernel patches
+- [`patches/`](patches/) — `0001`–`0007` bit-exact upstream patches + `0008`–`0011` FITQ, `--kv-cache int8`, gated kernel, and zero-shadow-cache prefill patches
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).

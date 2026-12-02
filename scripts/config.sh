@@ -82,12 +82,12 @@ image_hash() {
 }
 CONTAINER_NAME="${CONTAINER_NAME:-inkling2-mini-170hx-tf}"
 
-# Serving defaults: 3 x 256K int8 KV + 8.8 GiB GPU prompt cache + full 24/24 IMMA prefill cache on 64 GB HBM.
+# Serving defaults: 8 x 256K int8 KV + ~8.6 GiB GPU prompt cache on 64 GB HBM (fused FITQ prefill, 0 GiB shadow cache).
 SERVED_NAME="${SERVED_NAME:-inkling2-mini}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 CONTEXT="${CONTEXT:-262144}"
-PARALLEL="${PARALLEL:-3}"
+PARALLEL="${PARALLEL:-8}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 KV_DTYPE="${KV_DTYPE:-int8}"
 THINKING="${THINKING:-1}"
@@ -103,9 +103,9 @@ PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"
 
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-1}"
 
-# 14.81 GiB target + 0.48 GiB DFlash2 + 23.3 GiB full 24/24 IMMA prefill cache (~39 GiB).
+# 14.81 GiB target + 0.48 GiB DFlash2 + ~1.7 GiB CUDA/runtime scratch (~17 GiB; fused FITQ prefill uses 0 GiB shadow cache).
 # Inkling-2-Mini KV cache bytes/token: bf16 = 32,768 B/tok, int8 = 16,896 B/tok + 256 MiB fixed rings per stream.
-WEIGHTS_GIB="${WEIGHTS_GIB:-39}"
+WEIGHTS_GIB="${WEIGHTS_GIB:-17}"
 kv_mib() {
   local ctx=${1:-$CONTEXT} per=32768
   [[ "$KV_DTYPE" == int8 ]] && per=16896
