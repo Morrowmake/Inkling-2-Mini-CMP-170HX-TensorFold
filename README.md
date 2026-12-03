@@ -63,7 +63,7 @@ On a `64 GB` CMP 170HX, the `14.81 GiB` target weights, `0.48 GiB` DFlash2 draft
 |---|---|---|---:|
 | **`8 × 256K` `int8` KV *(default)*** | `./start.sh` | `8 × 256K` (`4.60 GiB`/stream, `2.1M` total KV tokens) | `~8.6 GiB` |
 | **`6 × 256K` `int8` KV** | `PARALLEL=6 CONTEXT=262144 ./start.sh restart` | `6 × 256K` (`4.60 GiB`/stream) | `16.0 GiB` |
-| **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.57 GiB`/stream) | `~4.5 GiB` |
+| **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.57 GiB`/stream) | `4.4 GiB` |
 | **`8 × 128K` `int8` KV** | `PARALLEL=8 CONTEXT=131072 ./start.sh restart` | `8 × 128K` (`2.57 GiB`/stream) | `16.0 GiB` |
 
 ---
@@ -95,15 +95,16 @@ On a `64 GB` CMP 170HX, the `14.81 GiB` target weights, `0.48 GiB` DFlash2 draft
 | `128K` | `131,106` | `5,687.1` | `23.11 s` |
 | `256K` | `262,177` | `3,893.6` | `67.39 s` |
 
-### `sparkDash DecodeBench` (`C1–C8` at `128K`, `--context 131072 --parallel 8 --thinking-budget 1 --top-k 20`)
-`45 / 45` streams OK (`0` failures; `100%` direct content on first token):
+### `sparkDash DecodeBench` (`C1–C16` at `128K`, `--context 131072 --parallel 16 --thinking-budget 1 --top-k 20`, 3-run median)
+`279 / 279` streams OK (`0` failures; `4.4 GiB` prompt cache; `100%` direct content on first token):
 
 | Concurrency | Prose — Aggregate *(Mean / user)* | Code — Aggregate *(Mean / user)* | Structured — Aggregate *(Mean / user)* |
 |---:|---:|---:|---:|
-| `1` | `231.6 tok/s` *(231.6)* | `374.9 tok/s` *(374.9)* | `485.9 tok/s` *(485.9)* |
-| `2` | `281.4 tok/s` *(144.8)* | `457.2 tok/s` *(240.2)* | `745.2 tok/s` *(372.7)* |
-| `4` | `342.3 tok/s` *(94.1)* | `487.0 tok/s` *(167.8)* | `972.5 tok/s` *(243.2)* |
-| `8` | `501.5 tok/s` *(70.5)* | `798.3 tok/s` *(113.1)* | `1,433.9 tok/s` *(179.4)* |
+| `1` | `211.3 tok/s` *(211.3)* | `312.1 tok/s` *(312.1)* | `481.1 tok/s` *(481.1)* |
+| `2` | `270.6 tok/s` *(141.1)* | `495.8 tok/s` *(249.1)* | `740.1 tok/s` *(370.1)* |
+| `4` | `376.5 tok/s` *(102.7)* | `494.2 tok/s` *(154.3)* | `967.2 tok/s` *(241.8)* |
+| `8` | `531.5 tok/s` *(72.2)* | `608.7 tok/s` *(112.7)* | `1,430.0 tok/s` *(179.0)* |
+| `16` | `697.9 tok/s` *(47.0)* | `806.1 tok/s` *(67.6)* | `1,665.2 tok/s` *(104.2)* |
 
 ### Checks & Reference Measurements
 - **Same-engine batch speed vs `TFQ3` (`--no-drafts`):** `530–562 tok/s` (FITQ `4.70 bpw`) vs `58–135 tok/s` (`TFQ3`) — `4.0×–9.2×` faster.
