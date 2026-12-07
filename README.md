@@ -66,6 +66,8 @@ On a `64 GB` CMP 170HX, the `14.81 GiB` target weights, `0.48 GiB` DFlash2 draft
 | **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.57 GiB`/stream) | `4.4 GiB` |
 | **`8 × 128K` `int8` KV** | `PARALLEL=8 CONTEXT=131072 ./start.sh restart` | `8 × 128K` (`2.57 GiB`/stream) | `16.0 GiB` |
 
+On `80 GB` unlocked CMP 170HX / A100 cards, `~57 GiB` remains after weights and scratch — supporting higher concurrency (e.g. `PARALLEL=12 CONTEXT=262144` in `int8` KV, or `KV_DTYPE=bf16 PARALLEL=6 CONTEXT=262144` in lossless `BF16` KV) with larger GPU prompt cache headroom.
+
 ---
 
 ## Quality Evaluation
@@ -112,6 +114,25 @@ On a `64 GB` CMP 170HX, the `14.81 GiB` target weights, `0.48 GiB` DFlash2 draft
 - **Long-context verification:** `8 / 8` Needle-in-a-Haystack PASS across `64K` and `200K` in both `BF16` and `--kv-cache int8`. At `204K` context with DFlash2, cached multi-turn TTFT is `268.8–288.0 ms` with `206.8 tok/s` decode and `6 / 6` turns (`1,320 / 1,320` tokens) bit-identical (`OFF` vs DFlash2).
 - **Parity & shutdown:** `16 / 16` greedy replies bit-identical (`OFF 1u == OFF 16u == DFlash2 1u` and `250 W == 180 W`); `10 / 10` clean `SIGTERM` exits (`rc=0`).
 
+<details>
+<summary><b>Community Measurements: FF-Unlocked CMP 170HX (<code>128 SM</code> / <code>64 GiB</code> 8-FBP, PCIe Gen3×16, <code>180 W</code> &amp; <code>250 W</code>)</b></summary>
+
+Measured with default `8 × 256K` `int8` KV, `DFlash2` ON, `PROMPT_CACHE_GIB=0` for cold prefill (`T=0`, unique nonce, `max_tokens=1`, median of runs 2–4):
+
+| Context | `180 W` Cold Prefill (`128 SM`, TTFT) | `250 W` Cold Prefill (`128 SM`, TTFT) | Parallel `2u / 4u / 8u` (`180 W` → `250 W`) |
+|---|---:|---:|---:|
+| `4K` | `10,106 tok/s` (`0.41 s`) | **`11,807 tok/s`** (`0.35 s`) | `10.15–10.18K` → **`11.83–11.86K tok/s`** |
+| `8K` | `10,452 tok/s` (`0.78 s`) | **`12,167 tok/s`** (`0.67 s`) | — |
+| `16K` | `10,283 tok/s` (`1.59 s`) | **`12,022 tok/s`** (`1.36 s`) | `10.20K` → **`12.05–12.07K tok/s`** |
+| `32K` | `9,613 tok/s` (`3.41 s`) | **`11,279 tok/s`** (`2.90 s`) | `9.52K` → **`11.28–11.29K tok/s`** |
+| `64K` | `8,340 tok/s` (`7.85 s`) | **`9,813 tok/s`** (`6.67 s`) | — |
+| `128K` | `6,584 tok/s` (`19.89 s`) | **`7,774 tok/s`** (`16.84 s`) | — |
+
+- **Thermals (sustained clocks):** `180 W` median `990 MHz` (max `65 °C` core / `72 °C` HBM); `250 W` median `1,200 MHz` (max `73 °C` core / `76 °C` HBM).
+- **Verification (`180 W`, default `8.4 GiB` GPU prompt cache):** `T=0` determinism (`3/3`), streaming == non-streaming, tool call + round-trip, and thinking split all PASS; `15 / 15` (`8K–200K`) needle codes retrieved; `53 / 54` (`98.1%`) on a 54-task concurrent (`conc=8`) tool-using coding agent suite in `107.3 s` (`29.6 tasks/min`, `0` errors).
+
+</details>
+
 ---
 
 ## Configuration & Environment Overrides
@@ -121,6 +142,7 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | Variable | Default | Purpose |
 |---|---|---|
 | `GPU_ID` | `0` | Host GPU index passed to Docker `--gpus device=$GPU_ID` |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` | Passed into container so `GPU_ID` matches `nvidia-smi` on mixed-SM unlocked rigs |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | Listen address and port |
 | `CONTEXT` / `PARALLEL` | `262144` / `8` | Window length and concurrent stream slots |
 | `KV_DTYPE` | `int8` | Global KV cache precision (`int8` or `bf16`) |
