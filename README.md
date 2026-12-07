@@ -28,7 +28,7 @@ cd Inkling-2-Mini-CMP-170HX-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:420bd93-sm80` from pinned upstream TensorFold (`420bd93fbec9b019e5c3b3f3b317e9169892e963`) + `patches/0001`–`0011` using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:420bd93-sm80` from pinned upstream TensorFold (`420bd93fbec9b019e5c3b3f3b317e9169892e963`) + `patches/0001`–`0013` using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set) and verify `FITQ` magic bytes and pinned SHA-256 checksums.
 3. Validate serving flags, launch the container on `GPU 0` (`8 × 256K` context, `int8` KV, `~8.6 GiB` GPU prompt cache, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
@@ -163,5 +163,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — `0001`–`0007` bit-exact upstream patches + `0008`–`0011` FITQ, `--kv-cache int8`, gated kernel, and zero-shadow-cache prefill patches
+- [`patches/`](patches/) — `0001`–`0007` bit-exact upstream patches + `0008`–`0013` FITQ, `--kv-cache int8`, gated kernel, zero-shadow-cache prefill, and `sm_80` decode optimization patches (`rowdot_warp`, `dec_q16w8`, parallel `gate_down_tc16`)
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).

@@ -1,16 +1,3 @@
-From 855eeab124939fc41fb115faae62222e54831b10 Mon Sep 17 00:00:00 2001
-From: Cameron Basham <cambash23@gmail.com>
-Date: Thu, 3 Dec 2026 22:15:12 -0600
-Subject: [PATCH] fitq-hillclimb: E08 parallel gate_down_tc16 (tile=8) + E10
- shared draft floor (4)
-
----
- zig/kernels/cuda/inkling2/loop_math_p5.cuh | 12 ++++---
- zig/src/core/lanes/shared_round.zig        | 20 ++++++++++++
- zig/src/families/inkling2/loop_w3_cuda.zig | 37 ++++++++++++++++++----
- zig/src/platform/environment_fitq.zig      |  2 ++
- 4 files changed, 60 insertions(+), 11 deletions(-)
-
 diff --git a/zig/kernels/cuda/inkling2/loop_math_p5.cuh b/zig/kernels/cuda/inkling2/loop_math_p5.cuh
 index 6e76745..ebcf4e9 100644
 --- a/zig/kernels/cuda/inkling2/loop_math_p5.cuh
@@ -47,59 +34,26 @@ index 6e76745..ebcf4e9 100644
              float v = lane < 9 ? sh[w][r][lane] : 0.0f;
  #pragma unroll
              for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
-diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
-index b6d9707..a52dc4b 100644
---- a/zig/src/core/lanes/shared_round.zig
-+++ b/zig/src/core/lanes/shared_round.zig
-@@ -76,6 +76,17 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
-         try e.rule.budgetsForAt(whos, win.probe(e), sampled, budgets, plans.len, next_ctx)
-     else
-         try e.rule.budgetsForAt(whos, win.probe(e), sampled, budgets, whos.len, next_ctx);
-+    const floor = sharedDraftFloor();
-+    if (!calibration and floor > 0) {
-+        for (heads.items, budgets) |i, *b| {
-+            const s = plans[i].stream;
-+            if (s.finished or s.paused) continue;
-+            const room: i64 = @max(0, s.draftRoom() - 1);
-+            const cap: i64 = @min(@as(i64, @intCast(e.cfg.most_drafts)), room);
-+            const want: i64 = @min(@as(i64, @intCast(floor)), cap);
-+            if (b.* < want) b.* = want;
-+        }
-+    }
-     const ids = try a.alloc(ev.Value, heads.items.len);
-     for (ids, heads.items) |*id, i| id.* = str(plans[i].stream.id);
-     try trail.event(e, &.{ f("ev", str("budgets")), f("streams", .{ .list = ids }), f("depths", .{ .i64s = budgets }) });
-@@ -114,3 +125,12 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
-     }
-     if (e.backend.round_observer != null) e.backend.observed(paths);
- }
-+
-+var shared_draft_floor_cache: ?u32 = null;
-+fn sharedDraftFloor() u32 {
-+    return shared_draft_floor_cache orelse blk: {
-+        const r = @import("sys").environment.read(u32, "TF_HC_SHARED_DRAFT_FLOOR", 4) catch 0;
-+        shared_draft_floor_cache = r;
-+        break :blk r;
-+    };
-+}
 diff --git a/zig/src/families/inkling2/loop_w3_cuda.zig b/zig/src/families/inkling2/loop_w3_cuda.zig
-index 70033e7..6e35b78 100644
+index 70033e7..812440a 100644
 --- a/zig/src/families/inkling2/loop_w3_cuda.zig
 +++ b/zig/src/families/inkling2/loop_w3_cuda.zig
-@@ -121,6 +121,16 @@ pub fn gateUpRmsRot1u(k: *const Kernels, s: cuda.Stream, arg: GateUpRmsRot1uArgs
+@@ -120,7 +120,17 @@ pub fn gateUpRmsRot1u(k: *const Kernels, s: cuda.Stream, arg: GateUpRmsRot1uArgs
+     try cuda.launch.launch(k.gate_up_rms_rot_1u_w3_fn, .{ .grid = .{ .x = 36, .y = 1, .z = roles }, .block = .{ .x = 288 } }, s, &a);
  }
  
- /// Bit-exact multi-stream verify gateP5: chunks exact FP32 gate_down_tc16 in 16-row strips + TC gate_up (0 ULP vs 1u).
-+
+-/// Bit-exact multi-stream verify gateP5: chunks exact FP32 gate_down_tc16 in 16-row strips + TC gate_up (0 ULP vs 1u).
 +var gd16_tile_cache: ?u32 = null;
++/// TF_INKLING2_GD16_TILE (0, 8 or 16; default 8): parallel grid.y row tile size for gate_down_tc16 (0 = stock loop).
 +fn gd16Tile() u32 {
 +    return gd16_tile_cache orelse blk: {
-+        const r = @import("sys").environment.read(u32, "TF_HC_GD16_TILE", 8) catch 8;
++        const r = @import("sys").environment.read(u32, "TF_INKLING2_GD16_TILE", 8) catch 8;
 +        gd16_tile_cache = r;
 +        break :blk r;
 +    };
 +}
 +
++/// Bit-exact multi-stream verify gateP5: parallel grid.y exact FP32 gate_down_tc16 + TC gate_up (0 ULP vs 1u).
  pub fn gateP5Exact(k: *const loop_math.Kernels, s: cuda.Stream, g: loop_math.Gate3Args, joined_base: u64, done_base: u64, rows: usize, roles: u32, prejoined: bool) !void {
      if (rows <= 16) return loop_math.gateP5(k, s, g, joined_base, done_base, rows, roles, prejoined);
      const j_stride: u64 = rows * 2 * @as(usize, @intCast(g.c)) * 2;
@@ -142,18 +96,24 @@ index 70033e7..6e35b78 100644
      if (rows >= 64) return gateUpTcW3(&k.w3, s, g, rows, roles);
      var a3: cuda.Args = .{};
 diff --git a/zig/src/platform/environment_fitq.zig b/zig/src/platform/environment_fitq.zig
-index b2a4caa..3497940 100644
+index 70e8282..143dbaa 100644
 --- a/zig/src/platform/environment_fitq.zig
 +++ b/zig/src/platform/environment_fitq.zig
-@@ -14,6 +14,8 @@ pub const rules = [_]env.Rule{
-     .{ .name = "TF_HC_CONV_SPLIT", .scope = .cuda, .kind = .u32, .forms = "1, 2, 3, 4, 6 or 9 (hill-climb E02; default 1 = stock 288-thread conv_static_p5 blocks)" },
-     .{ .name = "TF_HC_D64_SPLIT", .scope = .cuda, .kind = .u32, .forms = "K splits (hill-climb E03; default 0 = stock unsplit 33..64-row halves decode)" },
-     .{ .name = "TF_HC_DEC_Q16W8", .scope = .cuda, .kind = .u32, .forms = "0 or 1 (hill-climb; default 1 = 16-row-slice q16w8 decode; 0 = stock 17..64-row plain8/t6 decode)" },
-+    .{ .name = "TF_HC_GD16_TILE", .scope = .cuda, .kind = .u32, .forms = "0, 8, or 16 (hill-climb E08; default 8 = parallel grid.y gate_down_tc16; 0 = stock loop)" },
-+    .{ .name = "TF_HC_SHARED_DRAFT_FLOOR", .scope = .cuda, .kind = .u32, .forms = "0..7 (hill-climb E10; default 4 = min shared draft budget per neural stream; 0 = stock)" },
+@@ -12,6 +12,7 @@ pub const rules = [_]env.Rule{
+     .{ .name = "TF_FLASHNEXT_GDN_KHEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses strict bit-exact v4_2w GDN chunk scan instead of shared-K-head khead_v8_k2)" },
+     .{ .name = "TF_FITQ_DEC_Q16W8", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 1 uses 16-row-slice 8-warp q16w8 decode for unsplit plain8/t6 at 17..64 rows, 0 uses stock decode)" },
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .scope = .cuda, .kind = .u32, .forms = "whole rows (default 128; largest row count sent to rowdot_warp instead of rowdot_tiles, 0 uses stock rowdot_tiles for every 32+ row call)" },
++    .{ .name = "TF_INKLING2_GD16_TILE", .scope = .cuda, .kind = .u32, .only = &.{ 0, 8, 16 }, .forms = "0, 8 or 16 (default 8; parallel grid.y gate_down_tc16 row tile size, 0 uses stock sequential 16-row loop)" },
      .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
  };
  
--- 
-2.56.0
-
+@@ -40,6 +41,9 @@ pub const valid = [_]Case{
+     .{ .name = "TF_FITQ_DEC_Q16W8", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .raw = "128", .n = 128 },
++    .{ .name = "TF_INKLING2_GD16_TILE", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_GD16_TILE", .raw = "8", .n = 8 },
++    .{ .name = "TF_INKLING2_GD16_TILE", .raw = "16", .n = 16 },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "1", .n = 1 },
+ };
