@@ -155,12 +155,12 @@ TARGET_PHOTON=balanced CONTEXT=1048576 PARALLEL=4 ./start.sh restart
 
 | `TARGET_PHOTON` | Compressed Global Visits (`C=8`) | Stream @ `256K` | Max `256K` (64 GB) | Max `1M` (64 GB) | Peak Agg Decode (`37K`/stream) | `240K` Prefill TTFT | Short `equiv` (`<= 1,024` tok) | `248K` Shared-Prefix Gate (`short`, `tool`, `s200k`, `multi`, `qa64k`) |
 |---|---|---:|---:|---:|---:|---:|---|---|
-| **`off` *(default)*** | `0 / 8` | `4,667 MiB` | `8` (`55.4 GiB`) | `2` | `303.8 tok/s` (`C=8`) | `50.80 s` | `24 / 24` | `31 / 31` (`100.0%`) |
-| **`lossless`** | `3 / 8` (`0x2a`: `g1, g3, g5`) | **`3,327 MiB`** (`1.40×`) | **`12`** (`+50%`) | **`3`** (`+50%`) | **`518.4 tok/s`** (`1.71×`, `C=12`) | **`47.38 s`** (`-6.7%`) | **`24 / 24`** *(bit-exact)* | **`31 / 31` (`100.0%`)** + live **`915K`** needle PASS |
-| **`balanced`** | `4 / 8` (`0x6c`: `g2, g3, g5, g6`) | **`2,880 MiB`** (`1.62×`) | **`15`** (`+88%`) | **`4`** (`2.0×`) | **`580.8 tok/s`** (`1.91×`, `C=15`) | **`44.76 s`** (`-11.9%`) | **`24 / 24`** *(bit-exact)* | `29 / 31` (`93.5%`; `10/10` multi-needle, `11/12` s200k, `2/3` qa64k, `2/2` tool) |
+| **`off` *(default)*** | `0 / 8` | `4,667 MiB` | `8` (`55.4 GiB`) | `1–2`* | `293.4 tok/s` (`C=8`) | `50.95 s` | `24 / 24` | `31 / 31` (`100.0%`) |
+| **`lossless`** | `3 / 8` (`0x2a`: `g1, g3, g5`) | **`3,327 MiB`** (`1.40×`) | **`12`** (`+50%`) | **`3`** | **`552.3 tok/s`** (`1.88×`, `C=12`) | **`42.94 s`** (`-15.7%`) | **`24 / 24`** *(bit-exact)* | **`31 / 31` (`100.0%`)** + live **`915K`** needle PASS |
+| **`balanced`** | `4 / 8` (`0x6c`: `g2, g3, g5, g6`) | **`2,880 MiB`** (`1.62×`) | **`15`** (`+88%`) | **`3–4`* | **`617.2 tok/s`** (`2.10×`, `C=15`) | **`43.98 s`** (`-13.7%`) | **`24 / 24`** *(bit-exact)* | `29 / 31` (`93.5%`; `10/10` multi-needle, `11/12` s200k, `2/3` qa64k, `2/2` tool) + live **`915K`** needle PASS (`101.4 tok/s`) |
 
-- **Direct engine env vars:** `TF_INKLING2_TARGET_PHOTON=<path.tpkv>` and `TF_INKLING2_TARGET_PHOTON_PROFILE=lossless|balanced|file` (requires `--kv-cache int8`; unset profile reads the `.tpkv` header mask, which defaults to `lossless` on the unified `c8` sidecar).
-- **Trade-offs:** Keeping the 26.4B weights frozen means single-stream (`C=1`) decode is flat to slightly slower (`-5%` to `-10%` on `lossless`; flat to `+3%` on `balanced`). The win is `1.5×–1.9×` more concurrent long-context streams on one card, `1.7×–1.9×` higher peak aggregate throughput, and `-6.7%` to `-11.9%` faster prefill at `240K`.
+- **Direct engine env vars:** `TF_INKLING2_TARGET_PHOTON=<path.tpkv>` and `TF_INKLING2_TARGET_PHOTON_PROFILE=lossless|balanced|all8|file` (requires `--kv-cache int8`; unset profile reads the `.tpkv` header mask, which defaults to `lossless` on the unified `c8` sidecar; runtime supports chunk sizes `C <= 16`).
+- **Kernel & trade-offs:** Patch `0014` includes a 0-spill BF16 Tensor-Core 2-stage `cp.async` split-K verify kernel (`target_photon_splitk.cuh`) that shares every coarse & local INT8 KV tile read across all 8 DFlash2 verify rows (`+24%` to `+86%` faster than scalar per-row decode). With it, `lossless` matches or beats stock on single-stream DFlash2 decode (`182.1 tok/s` at `128K`, `180.7 tok/s` at `192K` = `+12.7%` vs stock) and beats stock at every concurrency (`C=4`: `+12.4%`, `C=8`: `+5.9%`, `C=12`: `1.88×`) while delivering `-15.7%` lower `240K` TTFT. (*`1M` max streams with DFlash2 on `64 GB`: `1` off, `3` lossless/balanced; `2` off / `4` balanced without DFlash2 or with `TF_INKLING2_PROMPT_ROWS=1024`.)
 
 ---
 
