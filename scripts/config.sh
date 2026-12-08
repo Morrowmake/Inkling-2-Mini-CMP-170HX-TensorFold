@@ -43,6 +43,28 @@ DRAFTER_MOUNT=/models/draft
 DRAFTER_FETCH="${DRAFTER_FETCH:-1}"
 drafts_label() { if [[ "$DRAFTS" == 1 ]]; then echo DFlash2; else echo off; fi; }
 
+# Optional Target-PHOTON compact INT8 KV sidecar (mounted read-only at /models/photon).
+# One 6.13 MiB C=8 sidecar supports both selectable profiles (0% impact when TARGET_PHOTON=off):
+#   off      = stock full INT8 global KV (default; 8 x 256K / 2 x 1M on 64 GB)
+#   lossless = 3/8 global visits compressed (L11 passes 1-3; 12 x 256K / 3 x 1M on 64 GB, 100% 248K gate)
+#   balanced = 4/8 global visits compressed (visits 17,23,35,41; 15 x 256K / 4 x 1M on 64 GB, 93.5% 248K gate)
+TARGET_PHOTON="${TARGET_PHOTON:-off}"
+TARGET_PHOTON="${TARGET_PHOTON,,}"
+TARGET_PHOTON_REPO="${TARGET_PHOTON_REPO:-cambash23/Inkling-2-Mini-Target-PHOTON-C8}"
+TARGET_PHOTON_REV="${TARGET_PHOTON_REV:-main}"
+TARGET_PHOTON_DIR="${TARGET_PHOTON_DIR:-$HOME/models/hf/Inkling-2-Mini-Target-PHOTON-C8}"
+TARGET_PHOTON_FILE="${TARGET_PHOTON_FILE:-inkling2_mini_target_photon_c8.tpkv}"
+TARGET_PHOTON_SHA256="${TARGET_PHOTON_SHA256:-604e1f9e7082c913cb78cb0f27eeaa81f452740faa63398e79a146d5e4d86fc9}"
+TARGET_PHOTON_MOUNT=/models/photon
+TARGET_PHOTON_FETCH="${TARGET_PHOTON_FETCH:-1}"
+kv_label() {
+  if [[ "$KV_DTYPE" == int8 && "$TARGET_PHOTON" != off ]]; then
+    echo "int8 (Target-PHOTON $TARGET_PHOTON)"
+  else
+    echo "$KV_DTYPE"
+  fi
+}
+
 # GPU selection and CUDA architecture (CMP 170HX / A100: GA100, sm_80, 64-80 GB HBM2e).
 GPU_ID="${GPU_ID:-0}"
 CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
@@ -105,13 +127,22 @@ PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-1}"
 
 # 14.81 GiB target + 0.48 GiB DFlash2 + ~1.7 GiB CUDA/runtime scratch (~17 GiB; fused FITQ prefill uses 0 GiB shadow cache).
-# Inkling-2-Mini KV cache bytes/token: bf16 = 32,768 B/tok, int8 = 16,896 B/tok + 256 MiB fixed rings per stream.
+# Inkling-2-Mini KV cache bytes/token:
+#   bf16 = 32,768 B/tok + 256 MiB fixed; int8 = 16,896 B/tok + 256 MiB fixed;
+#   int8 + Target-PHOTON lossless = 11,180 B/tok + 536 MiB fixed (3,331 MiB @ 256K, 11,716 MiB @ 1M);
+#   int8 + Target-PHOTON balanced = 9,360 B/tok + 544 MiB fixed (2,884 MiB @ 256K, 9,904 MiB @ 1M).
 WEIGHTS_GIB="${WEIGHTS_GIB:-17}"
 kv_mib() {
-  local ctx=${1:-$CONTEXT} per=32768
-  [[ "$KV_DTYPE" == int8 ]] && per=16896
+  local ctx=${1:-$CONTEXT} per=32768 fixed=256
+  if [[ "$KV_DTYPE" == int8 ]]; then
+    case "$TARGET_PHOTON" in
+      lossless) per=11180; fixed=536 ;;
+      balanced) per=9360;  fixed=544 ;;
+      *)        per=16896; fixed=256 ;;
+    esac
+  fi
   [[ "$ctx" =~ ^[0-9]+$ ]] || ctx=$CONTEXT
-  echo $(( (per * ctx + 1048575) / 1048576 + 256 ))
+  echo $(( (per * ctx + 1048575) / 1048576 + fixed ))
 }
 mem_need_gib() {
   local ctx=${1:-$CONTEXT} par=${2:-$PARALLEL}
@@ -140,6 +171,7 @@ weights_stamp() {
   local f out=""
   local -a files=("$MODEL_DIR/$MODEL_FILE")
   [[ "$DRAFTS" == 1 ]] && files+=("$DRAFTER_DIR/$DRAFTER_FILE")
+  [[ "$TARGET_PHOTON" != off ]] && files+=("$TARGET_PHOTON_DIR/$TARGET_PHOTON_FILE")
   for f in "${files[@]}"; do
     out+="$(stat -c '%s %Y' "$f" 2>/dev/null || echo missing) "
   done
@@ -148,5 +180,5 @@ weights_stamp() {
 prepared_state() {
   local label
   label=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo missing)
-  echo "model=$MODEL_DIR drafts=$DRAFTS $(weights_stamp)image=$label patches=$(image_hash)"
+  echo "model=$MODEL_DIR drafts=$DRAFTS photon=$TARGET_PHOTON $(weights_stamp)image=$label patches=$(image_hash)"
 }

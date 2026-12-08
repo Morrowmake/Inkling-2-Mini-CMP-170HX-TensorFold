@@ -164,6 +164,10 @@ if [[ "$DRAFTS" == 1 && "${DRAFTER_FETCH:-0}" == 1 ]] && ! [[ -s "$DRAFTER_DIR/$
   log "The DFlash2 draft model is not complete in $DRAFTER_DIR: fetching it (~500 MB, resumable)"
   ./scripts/fetch.sh drafter "$DRAFTER_DIR"
 fi
+if [[ "$TARGET_PHOTON" != off && "${TARGET_PHOTON_FETCH:-0}" == 1 ]] && ! [[ -s "$TARGET_PHOTON_DIR/$TARGET_PHOTON_FILE" ]]; then
+  log "Target-PHOTON sidecar ($TARGET_PHOTON) is not present in $TARGET_PHOTON_DIR: fetching it (~6.1 MiB)"
+  ./scripts/fetch.sh photon "$TARGET_PHOTON_DIR"
+fi
 
 log "Verifying checkpoint at $MODEL_DIR ($MODEL_LABEL)"
 [[ -d "$MODEL_DIR" ]] || die "MODEL_DIR=$MODEL_DIR is not a directory: point it at the $MODEL_LABEL folder"
@@ -207,6 +211,27 @@ if magic != b"FITQ":
   log "DFlash2 draft OK: $DRAFTER_DIR ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
 fi
 
+if [[ "$TARGET_PHOTON" != off ]]; then
+  [[ -s "$TARGET_PHOTON_DIR/$TARGET_PHOTON_FILE" ]] ||
+    die "$TARGET_PHOTON_DIR holds no Target-PHOTON sidecar ($TARGET_PHOTON_FILE): scripts/fetch.sh photon, set TARGET_PHOTON_DIR, or TARGET_PHOTON=off"
+  PCHECK_PY='
+import os, struct, sys
+fpath = os.path.join(sys.argv[1], sys.argv[2])
+sz = os.path.getsize(fpath)
+if sz != 6422592:
+    sys.exit("unexpected size %d (expected 6422592)" % sz)
+with open(fpath, "rb") as fh:
+    hdr = fh.read(64)
+if hdr[:8] != b"TFINKPH1":
+    sys.exit("bad magic %r (expected b\"TFINKPH1\")" % hdr[:8])
+ver, c, w_loc, sink, mask, _, nh, stride = struct.unpack("<IIIIQQII", hdr[8:48])
+if ver != 1 or c != 8 or nh != 64 or stride != 100352:
+    sys.exit("unexpected header ver=%d C=%d nh=%d stride=%d" % (ver, c, nh, stride))
+print("TFINKPH1 v%d C=%d w_loc=%d sink=%d (6.13 MiB)" % (ver, c, w_loc, sink))'
+  pinfo=$(python3 -I -c "$PCHECK_PY" "$TARGET_PHOTON_DIR" "$TARGET_PHOTON_FILE" 2>&1) || die "Target-PHOTON check failed: $pinfo"
+  log "Target-PHOTON OK: $pinfo (profile=$TARGET_PHOTON)"
+fi
+
 stamp=$(weights_stamp)
 if [[ $REHASH -eq 0 && "$(cat "$VERIFIED_MARKER" 2>/dev/null)" == "$stamp" ]]; then
   log "SHA-256 already verified for these files (same size and mtime; --rehash checks again)"
@@ -218,8 +243,12 @@ else
     got=$(sha256sum "$DRAFTER_DIR/$DRAFTER_FILE" | cut -d' ' -f1)
     [[ "$got" == "$DRAFTER_SHA256" ]] || die "$DRAFTER_FILE SHA-256 is $got, not $DRAFTER_SHA256 ($DRAFTER_REPO)"
   fi
+  if [[ "$TARGET_PHOTON" != off ]]; then
+    got=$(sha256sum "$TARGET_PHOTON_DIR/$TARGET_PHOTON_FILE" | cut -d' ' -f1)
+    [[ "$got" == "$TARGET_PHOTON_SHA256" ]] || die "$TARGET_PHOTON_FILE SHA-256 is $got, not $TARGET_PHOTON_SHA256 ($TARGET_PHOTON_REPO)"
+  fi
   printf '%s' "$stamp" > "$VERIFIED_MARKER"
-  log "SHA-256 OK: target ${MODEL_SHA256:0:12}$( [[ "$DRAFTS" == 1 ]] && echo ", DFlash2 ${DRAFTER_SHA256:0:12}")"
+  log "SHA-256 OK: target ${MODEL_SHA256:0:12}$( [[ "$DRAFTS" == 1 ]] && echo ", DFlash2 ${DRAFTER_SHA256:0:12}")$( [[ "$TARGET_PHOTON" != off ]] && echo ", Target-PHOTON ${TARGET_PHOTON_SHA256:0:12}")"
 fi
 
 prepared_state > "$PREPARED_MARKER"

@@ -1,0 +1,1796 @@
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index d60d555..aeccb11 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -547,3 +547,4 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
+ #define INK2_W3_SELECT
+ #define INK2_W3_ATTN
+ #include "router_w3.cuh"
++#include "target_photon.cuh"
+diff --git a/zig/kernels/cuda/inkling2/prompt_attention.cu b/zig/kernels/cuda/inkling2/prompt_attention.cu
+index 4cdeba6..5679fda 100644
+--- a/zig/kernels/cuda/inkling2/prompt_attention.cu
++++ b/zig/kernels/cuda/inkling2/prompt_attention.cu
+@@ -379,3 +379,4 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_attn_prompt_sliding
+ 
+ #include "prompt_attn_p5.cuh"
+ #include "prompt_attn_w3.cuh"
++#include "target_photon_prompt.cuh"
+diff --git a/zig/kernels/cuda/inkling2/target_photon.cuh b/zig/kernels/cuda/inkling2/target_photon.cuh
+new file mode 100644
+index 0000000..333c8f2
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/target_photon.cuh
+@@ -0,0 +1,398 @@
++// Target-PHOTON compact INT8 KV pooling, split-K decode attention, and merge (sm_80, 0 register spills).
++#pragma once
++
++namespace ink2tph {
++
++using ink2::Seg;
++using ink2::bf;
++using ink2::tobf;
++using ink2::kDim;
++using ink2::kRel;
++using ink2::kExtent;
++using ink2::kLog2e;
++using ink2::warpSum;
++
++constexpr int kHeadWeightStride = 100352;
++
++__device__ __forceinline__ int calcEndG(int p0, int w_loc, int chunk_size) {
++    return (p0 >= w_loc) ? ((p0 - w_loc) / chunk_size) : 0;
++}
++
++__device__ __forceinline__ int calcCoarseCount(int end_g, int chunk_size, int sink_tokens) {
++    const int sink_g = sink_tokens / chunk_size;
++    return (end_g <= sink_g) ? (end_g * chunk_size) : (sink_tokens + (end_g - sink_g));
++}
++
++// Pool newly eligible chunks [start_g .. end_g) from local_ring into compact coarse pool (runs BEFORE prep).
++// Grid: (n_chunk_ctas, kv_heads, streams), Block: (128, 1, 1). Read-only on meta_done (race-free).
++extern "C" __global__ void tf_ink2_tph_pool_compact_i8(
++    const uint16_t* __restrict__ loc_k, const uint16_t* __restrict__ loc_v,
++    uint16_t* __restrict__ crs_k, uint16_t* __restrict__ crs_v,
++    const uint32_t* __restrict__ meta_done,
++    const Seg* __restrict__ segs,
++    const uint8_t* __restrict__ weights,
++    int kv_heads, int loc_ring, int crs_ring, int g_idx,
++    int chunk_size, int w_loc, int sink_tokens) {
++    const int h = static_cast<int>(blockIdx.y);
++    const Seg s = segs[blockIdx.z];
++    const uint32_t* done_ptr = reinterpret_cast<const uint32_t*>(
++        reinterpret_cast<const uint8_t*>(meta_done) + static_cast<size_t>(s.off) * 2);
++    const int end_g = calcEndG(s.p0, w_loc, chunk_size);
++    int start_g = (s.p0 == 0) ? 0 : static_cast<int>(*done_ptr);
++    if (end_g < start_g) start_g = 0;
++    if (end_g <= start_g || chunk_size <= 1 || chunk_size > 8) return;
++
++    const int d = static_cast<int>(threadIdx.x);  // 0..127
++    const int warp = d >> 5;
++    const int lane = d & 31;
++    const int sink_g = sink_tokens / chunk_size;
++
++    const uint8_t* lk_base = reinterpret_cast<const uint8_t*>(loc_k) + static_cast<size_t>(s.off) * 2;
++    const uint16_t* lk_sc = reinterpret_cast<const uint16_t*>(lk_base + static_cast<size_t>(kv_heads) * loc_ring * kDim);
++    const uint8_t* lv_base = reinterpret_cast<const uint8_t*>(loc_v) + static_cast<size_t>(s.off) * 2;
++    const uint16_t* lv_sc = reinterpret_cast<const uint16_t*>(lv_base + static_cast<size_t>(kv_heads) * loc_ring * kDim);
++
++    uint8_t* ck_base = reinterpret_cast<uint8_t*>(crs_k) + static_cast<size_t>(s.off) * 2;
++    uint16_t* ck_sc = reinterpret_cast<uint16_t*>(ck_base + static_cast<size_t>(kv_heads) * crs_ring * kDim);
++    uint8_t* cv_base = reinterpret_cast<uint8_t*>(crs_v) + static_cast<size_t>(s.off) * 2;
++    uint16_t* cv_sc = reinterpret_cast<uint16_t*>(cv_base + static_cast<size_t>(kv_heads) * crs_ring * kDim);
++
++    const uint8_t* hb = weights + static_cast<size_t>(g_idx * 8 + h) * kHeadWeightStride;
++    const __half* fc1_w_T = reinterpret_cast<const __half*>(hb + 0);
++    const float* fc1_b = reinterpret_cast<const float*>(hb + 32768);
++    const float* fc2_w = reinterpret_cast<const float*>(hb + 33024);
++    const float* fc2_b = reinterpret_cast<const float*>(hb + 33536);
++    const float* pos_b = reinterpret_cast<const float*>(hb + 33544);
++    const __half* wk_m = reinterpret_cast<const __half*>(hb + 33792);
++    const float* bk_v = reinterpret_cast<const float*>(hb + 66560);
++    const __half* wv_m = reinterpret_cast<const __half*>(hb + 67072);
++    const float* bv_v = reinterpret_cast<const float*>(hb + 99840);
++
++    __shared__ float ks[8][128];
++    __shared__ float vs[8][128];
++    __shared__ float h_act[64];
++    __shared__ float sk[8];
++    __shared__ float sv[8];
++    __shared__ float kp_s[128];
++    __shared__ float vp_s[128];
++    __shared__ float smax_k[4];
++    __shared__ float smax_v[4];
++
++    for (int g = start_g + static_cast<int>(blockIdx.x); g < end_g; g += static_cast<int>(gridDim.x)) {
++        if (g < sink_g) {
++            // Exact copy of initial sink tokens [0 .. sink_tokens - 1]
++            for (int j = 0; j < chunk_size; ++j) {
++                const int tok = g * chunk_size + j;
++                const size_t src_row = static_cast<size_t>(h) * loc_ring + static_cast<size_t>(tok % loc_ring);
++                const size_t dst_row = static_cast<size_t>(h) * crs_ring + static_cast<size_t>(tok);
++                ck_base[dst_row * 128 + d] = lk_base[src_row * 128 + d];
++                cv_base[dst_row * 128 + d] = lv_base[src_row * 128 + d];
++                if (d == 0) {
++                    ck_sc[dst_row] = lk_sc[src_row];
++                    cv_sc[dst_row] = lv_sc[src_row];
++                }
++            }
++            continue;
++        }
++
++        for (int j = 0; j < chunk_size; ++j) {
++            const int tok = g * chunk_size + j;
++            const size_t src_row = static_cast<size_t>(h) * loc_ring + static_cast<size_t>(tok % loc_ring);
++            const float ksc = __half2float(__ushort_as_half(lk_sc[src_row]));
++            const float vsc = __half2float(__ushort_as_half(lv_sc[src_row]));
++            ks[j][d] = static_cast<float>(static_cast<int8_t>(lk_base[src_row * 128 + d])) * ksc;
++            vs[j][d] = static_cast<float>(static_cast<int8_t>(lv_base[src_row * 128 + d])) * vsc;
++        }
++        __syncthreads();
++
++        for (int j = 0; j < chunk_size; ++j) {
++            if (d < 64) {
++                float acc = fc1_b[d];
++                for (int i = 0; i < 128; ++i) acc += ks[j][i] * __half2float(fc1_w_T[i * 64 + d]);
++                for (int i = 0; i < 128; ++i) acc += vs[j][i] * __half2float(fc1_w_T[(128 + i) * 64 + d]);
++                h_act[d] = acc / (1.0f + expf(-acc));
++            }
++            __syncthreads();
++            if (d < 2) {
++                float sv_out = fc2_b[d] + pos_b[j * 2 + d];
++                const float* wrow = fc2_w + d * 64;
++                for (int m = 0; m < 64; ++m) sv_out += h_act[m] * wrow[m];
++                if (d == 0) sk[j] = sv_out;
++                else sv[j] = sv_out;
++            }
++            __syncthreads();
++        }
++
++        if (d == 0) {
++            float mx = sk[0];
++            for (int j = 1; j < chunk_size; ++j) mx = fmaxf(mx, sk[j]);
++            float sm = 0.0f;
++            for (int j = 0; j < chunk_size; ++j) { sk[j] = expf(sk[j] - mx); sm += sk[j]; }
++            const float inv = 1.0f / sm;
++            for (int j = 0; j < chunk_size; ++j) sk[j] *= inv;
++        } else if (d == 1) {
++            float mx = sv[0];
++            for (int j = 1; j < chunk_size; ++j) mx = fmaxf(mx, sv[j]);
++            float sm = 0.0f;
++            for (int j = 0; j < chunk_size; ++j) { sv[j] = expf(sv[j] - mx); sm += sv[j]; }
++            const float inv = 1.0f / sm;
++            for (int j = 0; j < chunk_size; ++j) sv[j] *= inv;
++        }
++        __syncthreads();
++
++        float k_sum = 0.0f, v_sum = 0.0f;
++        for (int j = 0; j < chunk_size; ++j) {
++            k_sum += sk[j] * ks[j][d];
++            v_sum += sv[j] * vs[j][d];
++        }
++        kp_s[d] = k_sum;
++        vp_s[d] = v_sum;
++        __syncthreads();
++
++        float ko = kp_s[d] + bk_v[d];
++        float vo = vp_s[d] + bv_v[d];
++        for (int i = 0; i < 128; ++i) {
++            ko += kp_s[i] * __half2float(wk_m[i * 128 + d]);
++            vo += vp_s[i] * __half2float(wv_m[i * 128 + d]);
++        }
++
++        const float k_wmax = ink2kv8::warpMax(fabsf(ko));
++        const float v_wmax = ink2kv8::warpMax(fabsf(vo));
++        if (lane == 0) {
++            smax_k[warp] = k_wmax;
++            smax_v[warp] = v_wmax;
++        }
++        __syncthreads();
++        const float kamax = fmaxf(fmaxf(smax_k[0], smax_k[1]), fmaxf(smax_k[2], smax_k[3]));
++        const float vamax = fmaxf(fmaxf(smax_v[0], smax_v[1]), fmaxf(smax_v[2], smax_v[3]));
++
++        const __half ksc_h = __float2half_rn(kamax * (1.0f / 127.0f));
++        const float ksc = __half2float(ksc_h);
++        const int kq = min(127, max(-127, __float2int_rn(ksc > 0.0f ? (ko / ksc) : 0.0f)));
++        const uint8_t kbyte = static_cast<uint8_t>(static_cast<int8_t>(kq));
++
++        const __half vsc_h = __float2half_rn(vamax * (1.0f / 127.0f));
++        const float vsc = __half2float(vsc_h);
++        const int vq = min(127, max(-127, __float2int_rn(vsc > 0.0f ? (vo / vsc) : 0.0f)));
++        const uint8_t vbyte = static_cast<uint8_t>(static_cast<int8_t>(vq));
++
++        const size_t dst_slot = static_cast<size_t>(sink_tokens + (g - sink_g));
++        const size_t dst_row = static_cast<size_t>(h) * crs_ring + dst_slot;
++        ck_base[dst_row * 128 + d] = kbyte;
++        cv_base[dst_row * 128 + d] = vbyte;
++        if (d == 0) {
++            ck_sc[dst_row] = __half_as_ushort(ksc_h);
++            cv_sc[dst_row] = __half_as_ushort(vsc_h);
++        }
++        __syncthreads();
++    }
++}
++
++// Race-free done-watermark update after tf_ink2_tph_pool_compact_i8. Grid: (streams, 1, 1), Block: (1, 1, 1).
++extern "C" __global__ void tf_ink2_tph_mark_done(
++    uint32_t* __restrict__ meta_done, const Seg* __restrict__ segs,
++    int chunk_size, int w_loc) {
++    const Seg s = segs[blockIdx.x];
++    uint32_t* done_ptr = reinterpret_cast<uint32_t*>(
++        reinterpret_cast<uint8_t*>(meta_done) + static_cast<size_t>(s.off) * 2);
++    *done_ptr = static_cast<uint32_t>(calcEndG(s.p0, w_loc, chunk_size));
++}
++
++// Split-K decode / window / batched attention for PHOTON-compressed global visits (group <= 4, dim = 128).
++// Grid: (rows, kv_heads, n_parts + 1), Block: (128, 1, 1) (4 warps).
++// Partitions 0..n_parts-1 cover coarse slots [0..n_coarse-1]; partition n_parts covers exact local [loc_lo..pos].
++extern "C" __global__ void __launch_bounds__(128, 4) tf_ink2_tph_decode_splitk_i8(
++    const uint16_t* __restrict__ q,
++    const uint16_t* __restrict__ loc_k, const uint16_t* __restrict__ loc_v,
++    const uint16_t* __restrict__ crs_k, const uint16_t* __restrict__ crs_v,
++    const uint16_t* __restrict__ rel_prep, const uint16_t* __restrict__ rel_proj,
++    const int* __restrict__ rpos, const int* __restrict__ rseg, const Seg* __restrict__ segs,
++    float* __restrict__ part_o, float2* __restrict__ part_ml,
++    int heads, int kv_heads, int loc_ring, int crs_ring,
++    int chunk_size, int w_loc, int sink_tokens, int n_parts, float scale, float log_c) {
++    const int row = static_cast<int>(blockIdx.x);
++    const int kvh = static_cast<int>(blockIdx.y);
++    const int part = static_cast<int>(blockIdx.z);
++    const int total_parts = n_parts + 1;
++    const int group = heads / kv_heads;
++    const int tid = static_cast<int>(threadIdx.x);
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    const Seg s = segs[rseg[row]];
++    const int pos = rpos[row];
++    const int end_g = calcEndG(s.p0, w_loc, chunk_size);
++    const int n_coarse = calcCoarseCount(end_g, chunk_size, sink_tokens);
++    const int loc_lo = end_g * chunk_size;
++    const bool is_local = (part == n_parts);
++
++    int k_start, k_end;
++    if (!is_local) {
++        const int per = (n_coarse + n_parts - 1) / n_parts;
++        k_start = part * per;
++        k_end = min(n_coarse, k_start + per);
++    } else {
++        k_start = loc_lo;
++        k_end = pos + 1;
++    }
++
++    if (k_start >= k_end) {
++        for (int g = 0; g < group; ++g) {
++            const size_t rh = static_cast<size_t>(row) * heads + static_cast<size_t>(kvh * group + g);
++            const size_t pidx = rh * total_parts + part;
++            part_o[pidx * kDim + tid] = 0.0f;
++            if (tid == 0) part_ml[pidx] = make_float2(-INFINITY, 0.0f);
++        }
++        return;
++    }
++
++    __shared__ float sh_rel[4][kRel];
++    __shared__ float sh_m[4][4];
++    __shared__ float sh_l[4][4];
++    __shared__ float sh_o[4][4][kDim];
++
++    if (is_local && tid < group * kRel) {
++        const int g = tid / kRel, rj = tid % kRel;
++        const size_t rh = static_cast<size_t>(row) * heads + static_cast<size_t>(kvh * group + g);
++        sh_rel[g][rj] = bf(__ldg(rel_prep + rh * kRel + rj));
++    }
++    __syncthreads();
++
++    float qv[4][4];
++#pragma unroll
++    for (int g = 0; g < 4; ++g) {
++        if (g < group) {
++            const size_t rh = static_cast<size_t>(row) * heads + static_cast<size_t>(kvh * group + g);
++            const uint2 qraw = __ldg(reinterpret_cast<const uint2*>(q + rh * kDim + lane * 4));
++            qv[g][0] = bf(static_cast<uint16_t>(qraw.x & 0xffffu));
++            qv[g][1] = bf(static_cast<uint16_t>(qraw.x >> 16));
++            qv[g][2] = bf(static_cast<uint16_t>(qraw.y & 0xffffu));
++            qv[g][3] = bf(static_cast<uint16_t>(qraw.y >> 16));
++        } else {
++            qv[g][0] = qv[g][1] = qv[g][2] = qv[g][3] = 0.0f;
++        }
++    }
++
++    const uint8_t* kq = is_local ? ink2kv8::qHeadPtr(loc_k, s.off, loc_ring, kvh)
++                                 : ink2kv8::qHeadPtr(crs_k, s.off, crs_ring, kvh);
++    const uint16_t* ks_p = is_local ? ink2kv8::sHeadPtr(loc_k, s.off, kv_heads, loc_ring, kvh)
++                                    : ink2kv8::sHeadPtr(crs_k, s.off, kv_heads, crs_ring, kvh);
++    const uint8_t* vq = is_local ? ink2kv8::qHeadPtr(loc_v, s.off, loc_ring, kvh)
++                                 : ink2kv8::qHeadPtr(crs_v, s.off, crs_ring, kvh);
++    const uint16_t* vs_p = is_local ? ink2kv8::sHeadPtr(loc_v, s.off, kv_heads, loc_ring, kvh)
++                                    : ink2kv8::sHeadPtr(crs_v, s.off, kv_heads, crs_ring, kvh);
++
++    float mw[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
++    float lw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    float ow[4][4];
++#pragma unroll
++    for (int g = 0; g < 4; ++g) ow[g][0] = ow[g][1] = ow[g][2] = ow[g][3] = 0.0f;
++
++    for (int k = k_start + warp; k < k_end; k += 4) {
++        const size_t slot = is_local ? static_cast<size_t>(k % loc_ring) : static_cast<size_t>(k);
++        const uint32_t k4 = __ldg(reinterpret_cast<const uint32_t*>(kq + slot * kDim + lane * 4));
++        const float ksc = __half2float(__ushort_as_half(__ldg(ks_p + slot)));
++        float kf[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            kf[i] = static_cast<float>(static_cast<int8_t>((k4 >> (8 * i)) & 0xffu)) * ksc;
++        }
++        const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(vq + slot * kDim + lane * 4));
++        const float vsc = __half2float(__ushort_as_half(__ldg(vs_p + slot)));
++        float vf[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            vf[i] = static_cast<float>(static_cast<int8_t>((v4 >> (8 * i)) & 0xffu)) * vsc;
++        }
++
++        const int dist = pos - k;
++        const bool need_rel = is_local && (dist >= 0) && (dist < kExtent);
++        const float c_bias = (!is_local && k >= sink_tokens) ? log_c : 0.0f;
++
++#pragma unroll
++        for (int g = 0; g < 4; ++g) {
++            if (g >= group) break;
++            float dot = warpSum(qv[g][0] * kf[0] + qv[g][1] * kf[1] + qv[g][2] * kf[2] + qv[g][3] * kf[3]) * scale;
++            if (need_rel) {
++                float rb = 0.0f;
++#pragma unroll
++                for (int rj = 0; rj < kRel; ++rj) {
++                    rb += sh_rel[g][rj] * bf(__ldg(rel_proj + static_cast<size_t>(rj) * kExtent + dist));
++                }
++                dot += rb;
++            } else {
++                dot += c_bias;
++            }
++            const float sc2 = dot * kLog2e;
++            const float mn = fmaxf(mw[g], sc2);
++            const float a = exp2f(mw[g] - mn);
++            const float b = exp2f(sc2 - mn);
++            lw[g] = lw[g] * a + b;
++            mw[g] = mn;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) ow[g][i] = ow[g][i] * a + b * vf[i];
++        }
++    }
++
++    for (int g = 0; g < group; ++g) {
++        if (lane == 0) {
++            sh_m[g][warp] = mw[g];
++            sh_l[g][warp] = lw[g];
++        }
++#pragma unroll
++        for (int i = 0; i < 4; ++i) sh_o[g][warp][lane * 4 + i] = ow[g][i];
++    }
++    __syncthreads();
++
++    // Reduce 4 warps across all 128 dims (1 thread per dim d = tid)
++    for (int g = 0; g < group; ++g) {
++        float M = sh_m[g][0];
++        M = fmaxf(M, sh_m[g][1]);
++        M = fmaxf(M, sh_m[g][2]);
++        M = fmaxf(M, sh_m[g][3]);
++        float L = 0.0f, O = 0.0f;
++        if (M > -INFINITY) {
++#pragma unroll
++            for (int w = 0; w < 4; ++w) {
++                const float alpha = (sh_m[g][w] > -INFINITY) ? exp2f(sh_m[g][w] - M) : 0.0f;
++                L += sh_l[g][w] * alpha;
++                O += sh_o[g][w][tid] * alpha;
++            }
++        }
++        const size_t rh = static_cast<size_t>(row) * heads + static_cast<size_t>(kvh * group + g);
++        const size_t pidx = rh * total_parts + part;
++        part_o[pidx * kDim + tid] = O;
++        if (tid == 0) part_ml[pidx] = make_float2(M, L);
++    }
++}
++
++// Merge split-K partitions [0..total_parts-1] + learned sink + sigmoid gate -> BF16 out.
++// Grid: (rows * heads, 1, 1), Block: (128, 1, 1).
++extern "C" __global__ void tf_ink2_tph_merge(
++    const float* __restrict__ part_o, const float2* __restrict__ part_ml,
++    const uint16_t* __restrict__ sink, const uint16_t* __restrict__ gate,
++    uint16_t* __restrict__ out, int total_parts) {
++    const size_t rh = blockIdx.x;
++    const int d = static_cast<int>(threadIdx.x);
++    float mm = -INFINITY, ll = 0.0f, oo = 0.0f;
++    for (int p = 0; p < total_parts; ++p) {
++        const size_t at = rh * total_parts + p;
++        const float2 ml = part_ml[at];
++        if (ml.x == -INFINITY) continue;
++        const float mn = fmaxf(mm, ml.x);
++        const float a = (mm > -INFINITY) ? exp2f(mm - mn) : 0.0f;
++        const float b = exp2f(ml.x - mn);
++        ll = ll * a + ml.y * b;
++        oo = oo * a + part_o[at * kDim + d] * b;
++        mm = mn;
++    }
++    const float sk = bf(sink[rh]) * kLog2e;
++    const float mf = fmaxf(mm, sk);
++    const float a = (mm > -INFINITY) ? exp2f(mm - mf) : 0.0f;
++    const float y = (oo * a) / (ll * a + exp2f(sk - mf));
++    const float gv = bf(gate[rh * kDim + d]);
++    out[rh * kDim + d] = tobf(y * (1.0f / (1.0f + expf(-gv))));
++}
++
++
++}  // namespace ink2tph
+diff --git a/zig/kernels/cuda/inkling2/target_photon_prompt.cuh b/zig/kernels/cuda/inkling2/target_photon_prompt.cuh
+new file mode 100644
+index 0000000..4016b5c
+--- /dev/null
++++ b/zig/kernels/cuda/inkling2/target_photon_prompt.cuh
+@@ -0,0 +1,305 @@
++// Two-phase (coarse + local) 4-warp Tensor-Core INT8 prompt attention for Target-PHOTON global visits (0 spills).
++#pragma once
++
++namespace ink2p {
++
++__device__ __forceinline__ void promptTilePhotonI8(
++    const uint16_t* __restrict__ q,
++    const uint16_t* __restrict__ loc_k, const uint16_t* __restrict__ loc_v,
++    const uint16_t* __restrict__ crs_k, const uint16_t* __restrict__ crs_v,
++    const uint16_t* __restrict__ tab, const Seg* __restrict__ segs,
++    const uint16_t* __restrict__ sink, const uint16_t* __restrict__ gate,
++    uint16_t* __restrict__ out,
++    int heads, int kv_heads, int loc_ring, int crs_ring,
++    int chunk_size, int w_loc, int sink_tokens, float scale, float log2_c,
++    uint16_t* smem) {
++    constexpr int kPairsF = 64, kThreadsF = 128, kKeysF = 32;
++    constexpr int kTileF = kKeysF * kDim, kStageF = 2 * kTileF;
++    constexpr int kQStageF = 2 * kKeysF * kDim;
++
++    const Seg s = segs[0];
++    const int group = heads / kv_heads;
++    const int total = s.n * group;
++    const int bx = static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x);
++    const int m0 = bx * kPairsF;
++    if (m0 >= total) return;
++    const int tile_hi = s.p0 + min(m0 + kPairsF - 1, total - 1) / group;
++    const int kvh = static_cast<int>(blockIdx.y);
++
++    const int end_g = (s.p0 >= w_loc) ? ((s.p0 - w_loc) / chunk_size) : 0;
++    const int sink_g = sink_tokens / chunk_size;
++    const int n_coarse = (end_g <= sink_g) ? (end_g * chunk_size) : (sink_tokens + (end_g - sink_g));
++    const int loc_lo = end_g * chunk_size;
++
++    const int warp = static_cast<int>(threadIdx.x) >> 5;
++    const int lane = static_cast<int>(threadIdx.x) & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int w0 = m0 + warp * 16;
++    const bool busy = w0 < total;
++    const int w_last = s.p0 + min(w0 + 15, total - 1) / group;
++
++    int pos[2];
++    bool ok[2];
++    size_t prow[2];
++    uint32_t qa[8][4];
++    for (int i = 0; i < 2; ++i) {
++        const int mr = w0 + g + i * 8;
++        ok[i] = mr < total;
++        const int lr = ok[i] ? mr / group : 0;
++        pos[i] = ok[i] ? s.p0 + lr : -1;
++        prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr % group : 0);
++    }
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        for (int i = 0; i < 2; ++i) {
++            const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
++            qa[k][i] = ok[i] ? src[0] : 0u;
++            qa[k][i + 2] = ok[i] ? src[4] : 0u;
++        }
++    }
++
++    float acc[16][4];
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++#pragma unroll
++    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
++
++    const int k_row = lane & 7, k_pc = lane >> 3;
++    const int v_row = lane & 15, v_pc = lane >> 4;
++    const float sc_log2e = scale * kLog2e;
++    uint8_t* qst = reinterpret_cast<uint8_t*>(smem + kStageF);
++    uint16_t* sst = reinterpret_cast<uint16_t*>(qst + 2 * 2 * kKeysF * kDim);
++
++    // Phase 1: Coarse PHOTON keys [0 .. n_coarse - 1] (no d_rel, all strictly < loc_lo <= s.p0 <= pos[i])
++    if (n_coarse > 0) {
++        const uint8_t* kq = ink2kv8::qHeadPtr(crs_k, s.off, crs_ring, kvh);
++        const uint16_t* ks_p = ink2kv8::sHeadPtr(crs_k, s.off, kv_heads, crs_ring, kvh);
++        const uint8_t* vq = ink2kv8::qHeadPtr(crs_v, s.off, crs_ring, kvh);
++        const uint16_t* vs_p = ink2kv8::sHeadPtr(crs_v, s.off, kv_heads, crs_ring, kvh);
++        const int n_tiles = (n_coarse + kKeysF - 1) / kKeysF;
++        ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst, sst, kq, ks_p, crs_ring, 0, 0, n_coarse - 1);
++        ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + kKeysF * kDim, sst + kKeysF, vq, vs_p, crs_ring, 0, 0, n_coarse - 1);
++        tf_common::cp_commit();
++
++        for (int it = 0; it < n_tiles; ++it) {
++            const int kt = it * kKeysF;
++            tf_common::cp_wait<0>();
++            __syncthreads();
++            if (it + 1 < n_tiles) {
++                const int nxt = (it + 1) & 1, nkt = kt + kKeysF;
++                ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + nxt * kQStageF, sst + nxt * (2 * kKeysF), kq, ks_p, crs_ring, nkt, 0, n_coarse - 1);
++                ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + nxt * kQStageF + kKeysF * kDim, sst + nxt * (2 * kKeysF) + kKeysF, vq, vs_p, crs_ring, nkt, 0, n_coarse - 1);
++                tf_common::cp_commit();
++            }
++            const int cur = it & 1;
++            ink2kv8::unpackSwizI8<kKeysF, kThreadsF>(smem, qst + cur * kQStageF, sst + cur * (2 * kKeysF), kt, 0, n_coarse - 1);
++            ink2kv8::unpackSwizI8<kKeysF, kThreadsF>(smem + kTileF, qst + cur * kQStageF + kKeysF * kDim, sst + cur * (2 * kKeysF) + kKeysF, kt, 0, n_coarse - 1);
++            __syncthreads();
++            const uint16_t* ks = smem;
++            const uint16_t* vs = smem + kTileF;
++
++            if (busy) {
++                float sc[4][4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
++#pragma unroll
++                    for (int k = 0; k < 8; k += 2) {
++                        uint32_t b[4];
++                        qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
++                        qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
++                        qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
++                    }
++                }
++                float mx[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    for (int e = 0; e < 4; ++e) {
++                        const int i = e >> 1;
++                        const int kp = kt + 8 * j + 2 * t + (e & 1);
++                        const bool live = ok[i] && kp < n_coarse;
++                        const float b2 = (kp >= sink_tokens) ? log2_c : 0.0f;
++                        sc[j][e] = live ? (sc[j][e] * sc_log2e + b2) : -INFINITY;
++                        mx[i] = fmaxf(mx[i], sc[j][e]);
++                    }
++                }
++                float alpha[2], mu[2];
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
++                    mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
++                    const float mn = fmaxf(m[i], mx[i]);
++                    mu[i] = mn == -INFINITY ? 0.0f : mn;
++                    alpha[i] = exp2f(m[i] - mu[i]);
++                    m[i] = mn;
++                    l[i] *= alpha[i];
++                }
++                uint32_t pk[4][2];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const uint16_t p0 = tobf(exp2f(sc[j][0] - mu[0])), p1 = tobf(exp2f(sc[j][1] - mu[0]));
++                    const uint16_t p2 = tobf(exp2f(sc[j][2] - mu[1])), p3 = tobf(exp2f(sc[j][3] - mu[1]));
++                    l[0] += bf(p0) + bf(p1);
++                    l[1] += bf(p2) + bf(p3);
++                    pk[j][0] = pack(p0, p1);
++                    pk[j][1] = pack(p2, p3);
++                }
++#pragma unroll
++                for (int n = 0; n < 16; ++n) {
++                    acc[n][0] *= alpha[0]; acc[n][1] *= alpha[0];
++                    acc[n][2] *= alpha[1]; acc[n][3] *= alpha[1];
++                }
++#pragma unroll
++                for (int u = 0; u < 2; ++u) {
++                    const uint32_t a0 = pk[2 * u][0], a1 = pk[2 * u][1], a2 = pk[2 * u + 1][0], a3 = pk[2 * u + 1][1];
++#pragma unroll
++                    for (int n = 0; n < 16; n += 2) {
++                        uint32_t b[4];
++                        qmm_frag::ldmatrix4t(b, tf_common::smem(vs + piece(16 * u + v_row, n + v_pc)));
++                        qmm_frag::mma(acc[n], a0, a1, a2, a3, b[0], b[1]);
++                        qmm_frag::mma(acc[n + 1], a0, a1, a2, a3, b[2], b[3]);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    // Phase 2: Exact local window keys [loc_lo .. tile_hi] in loc_ring (4096) with exact causal + d_rel bias
++    const int b_lo = loc_lo & ~(kKeysF - 1);
++    if (b_lo <= tile_hi) {
++        const uint8_t* kq = ink2kv8::qHeadPtr(loc_k, s.off, loc_ring, kvh);
++        const uint16_t* ks_p = ink2kv8::sHeadPtr(loc_k, s.off, kv_heads, loc_ring, kvh);
++        const uint8_t* vq = ink2kv8::qHeadPtr(loc_v, s.off, loc_ring, kvh);
++        const uint16_t* vs_p = ink2kv8::sHeadPtr(loc_v, s.off, kv_heads, loc_ring, kvh);
++        const int n_tiles = (tile_hi - b_lo) / kKeysF + 1;
++        ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst, sst, kq, ks_p, loc_ring, b_lo, loc_lo, tile_hi);
++        ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + kKeysF * kDim, sst + kKeysF, vq, vs_p, loc_ring, b_lo, loc_lo, tile_hi);
++        tf_common::cp_commit();
++
++        for (int it = 0; it < n_tiles; ++it) {
++            const int kt = b_lo + it * kKeysF;
++            tf_common::cp_wait<0>();
++            __syncthreads();
++            if (it + 1 < n_tiles) {
++                const int nxt = (it + 1) & 1, nkt = kt + kKeysF;
++                ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + nxt * kQStageF, sst + nxt * (2 * kKeysF), kq, ks_p, loc_ring, nkt, loc_lo, tile_hi);
++                ink2kv8::cpRowsI8<kKeysF, kThreadsF>(qst + nxt * kQStageF + kKeysF * kDim, sst + nxt * (2 * kKeysF) + kKeysF, vq, vs_p, loc_ring, nkt, loc_lo, tile_hi);
++                tf_common::cp_commit();
++            }
++            const int cur = it & 1;
++            ink2kv8::unpackSwizI8<kKeysF, kThreadsF>(smem, qst + cur * kQStageF, sst + cur * (2 * kKeysF), kt, loc_lo, tile_hi);
++            ink2kv8::unpackSwizI8<kKeysF, kThreadsF>(smem + kTileF, qst + cur * kQStageF + kKeysF * kDim, sst + cur * (2 * kKeysF) + kKeysF, kt, loc_lo, tile_hi);
++            __syncthreads();
++            const uint16_t* ks = smem;
++            const uint16_t* vs = smem + kTileF;
++
++            if (busy && kt <= w_last) {
++                float sc[4][4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
++#pragma unroll
++                    for (int k = 0; k < 8; k += 2) {
++                        uint32_t b[4];
++                        qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
++                        qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
++                        qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
++                    }
++                }
++                float mx[2] = {-INFINITY, -INFINITY};
++                const uint16_t* tb[2] = {tab + prow[0] * kExtent, tab + prow[1] * kExtent};
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    for (int e = 0; e < 4; ++e) {
++                        const int i = e >> 1;
++                        const int kp = kt + 8 * j + 2 * t + (e & 1);
++                        const bool live = ok[i] && kp >= loc_lo && kp <= pos[i];
++                        const int d = pos[i] - kp;
++                        const float bias = (live && d < kExtent) ? bf(__ldg(tb[i] + d)) : 0.0f;
++                        sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
++                        mx[i] = fmaxf(mx[i], sc[j][e]);
++                    }
++                }
++                float alpha[2], mu[2];
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
++                    mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
++                    const float mn = fmaxf(m[i], mx[i]);
++                    mu[i] = mn == -INFINITY ? 0.0f : mn;
++                    alpha[i] = exp2f(m[i] - mu[i]);
++                    m[i] = mn;
++                    l[i] *= alpha[i];
++                }
++                uint32_t pk[4][2];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const uint16_t p0 = tobf(exp2f(sc[j][0] - mu[0])), p1 = tobf(exp2f(sc[j][1] - mu[0]));
++                    const uint16_t p2 = tobf(exp2f(sc[j][2] - mu[1])), p3 = tobf(exp2f(sc[j][3] - mu[1]));
++                    l[0] += bf(p0) + bf(p1);
++                    l[1] += bf(p2) + bf(p3);
++                    pk[j][0] = pack(p0, p1);
++                    pk[j][1] = pack(p2, p3);
++                }
++#pragma unroll
++                for (int n = 0; n < 16; ++n) {
++                    acc[n][0] *= alpha[0]; acc[n][1] *= alpha[0];
++                    acc[n][2] *= alpha[1]; acc[n][3] *= alpha[1];
++                }
++#pragma unroll
++                for (int u = 0; u < 2; ++u) {
++                    const uint32_t a0 = pk[2 * u][0], a1 = pk[2 * u][1], a2 = pk[2 * u + 1][0], a3 = pk[2 * u + 1][1];
++#pragma unroll
++                    for (int n = 0; n < 16; n += 2) {
++                        uint32_t b[4];
++                        qmm_frag::ldmatrix4t(b, tf_common::smem(vs + piece(16 * u + v_row, n + v_pc)));
++                        qmm_frag::mma(acc[n], a0, a1, a2, a3, b[0], b[1]);
++                        qmm_frag::mma(acc[n + 1], a0, a1, a2, a3, b[2], b[3]);
++                    }
++                }
++            }
++        }
++    }
++
++    if (busy) {
++        for (int i = 0; i < 2; ++i) {
++            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
++            l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        if (!ok[i]) continue;
++        const float sk = bf(__ldg(sink + prow[i])) * kLog2e;
++        const float mf = fmaxf(m[i], sk);
++        const float a = (m[i] > -INFINITY) ? exp2f(m[i] - mf) : 0.0f;
++        const float inv_d = a / (l[i] * a + exp2f(sk - mf));
++        const uint16_t* gp = gate + prow[i] * kDim + 2 * t;
++        uint16_t* op = out + prow[i] * kDim + 2 * t;
++#pragma unroll
++        for (int n = 0; n < 16; ++n) {
++            const uint32_t g2 = __ldg(reinterpret_cast<const uint32_t*>(gp + 8 * n));
++            const float gv0 = bf(static_cast<uint16_t>(g2 & 0xffffu));
++            const float gv1 = bf(static_cast<uint16_t>(g2 >> 16));
++            const uint16_t r0 = tobf((acc[n][2 * i] * inv_d) * (1.0f / (1.0f + expf(-gv0))));
++            const uint16_t r1 = tobf((acc[n][2 * i + 1] * inv_d) * (1.0f / (1.0f + expf(-gv1))));
++            *reinterpret_cast<uint32_t*>(op + 8 * n) = pack(r0, r1);
++        }
++    }
++}
++
++}  // namespace ink2p
++
++extern "C" __global__ void __launch_bounds__(128, 2) tf_ink2_tph_prompt_i8(
++    const uint16_t* __restrict__ q,
++    const uint16_t* __restrict__ loc_k, const uint16_t* __restrict__ loc_v,
++    const uint16_t* __restrict__ crs_k, const uint16_t* __restrict__ crs_v,
++    const uint16_t* __restrict__ tab, const ink2p::Seg* __restrict__ segs,
++    const uint16_t* __restrict__ sink, const uint16_t* __restrict__ gate,
++    uint16_t* __restrict__ out,
++    int heads, int kv_heads, int loc_ring, int crs_ring,
++    int chunk_size, int w_loc, int sink_tokens, float scale, float log2_c) {
++    extern __shared__ __align__(16) uint16_t smem[];
++    ink2p::promptTilePhotonI8(q, loc_k, loc_v, crs_k, crs_v, tab, segs, sink, gate, out,
++                              heads, kv_heads, loc_ring, crs_ring, chunk_size, w_loc, sink_tokens, scale, log2_c, smem);
++}
+diff --git a/zig/src/families/inkling2/host_test.zig b/zig/src/families/inkling2/host_test.zig
+index 1166170..f4e0170 100644
+--- a/zig/src/families/inkling2/host_test.zig
++++ b/zig/src/families/inkling2/host_test.zig
+@@ -9,6 +9,7 @@ test {
+     _ = @import("names_test.zig");
+     _ = @import("plan.zig");
+     _ = @import("loop.zig");
++    _ = @import("target_photon.zig");
+     _ = @import("loop_model.zig");
+     _ = @import("loop_model_test.zig");
+     _ = @import("prompt.zig");
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index c419889..3af6948 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -60,6 +60,7 @@ pub const Layer = struct {
+ 
+ /// A layer's caches (addresses): K and V rows.
+ pub const Cache = struct { k: u64, v: u64 };
++pub const TphCache = struct { loc_k: u64, loc_v: u64, crs_k: u64, crs_v: u64, meta_done: u64 };
+ 
+ /// Sliding ring slots: the window plus a call's rows less one, so a chunk never overwrites keys it still reads.
+ pub fn ringFor(window: u32, rows: u32) u32 {
+@@ -150,6 +151,10 @@ pub const Kernels = struct {
+     attn_splitk_w2_i8: cuda.Function,
+     attn_splitk_w1_i8: cuda.Function,
+     merge: cuda.Function,
++    tph_pool_compact_i8: cuda.Function,
++    tph_mark_done: cuda.Function,
++    tph_decode_splitk_i8: cuda.Function,
++    tph_merge: cuda.Function,
+     pmod: cuda.Module,
+     attn_prompt: cuda.Function,
+     attn_prompt_i8: cuda.Function,
+@@ -160,6 +165,7 @@ pub const Kernels = struct {
+     attn_prompt_p5: cuda.Function,
+     attn_prompt_p5_i8: cuda.Function,
+     attn_prompt_sliding_p5: cuda.Function,
++    tph_prompt_i8: cuda.Function,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -189,6 +195,9 @@ pub const Kernels = struct {
+         const attn_prompt_sliding_p5 = try pmod.function(if (fast_prompt) "tf_ink2_attn_prompt_sliding_w3" else "tf_ink2_attn_prompt_sliding_p5");
+         try attn_prompt_sliding_p5.allowDynamicShared(prompt_fast_shared);
+         try attn_prompt_sliding_p5.setAttribute(.preferred_shared_memory_carveout, 100);
++        const tph_prompt_i8 = try pmod.function("tf_ink2_tph_prompt_i8");
++        try tph_prompt_i8.allowDynamicShared(prompt_fast_shared);
++        try tph_prompt_i8.setAttribute(.preferred_shared_memory_carveout, 100);
+         return .{
+             .mod = mod,
+             .pmod = pmod,
+@@ -201,6 +210,7 @@ pub const Kernels = struct {
+             .attn_prompt_p5 = attn_prompt_p5,
+             .attn_prompt_p5_i8 = attn_prompt_p5_i8,
+             .attn_prompt_sliding_p5 = attn_prompt_sliding_p5,
++            .tph_prompt_i8 = tph_prompt_i8,
+             .prep = try mod.function("tf_ink2_prep"),
+             .prep_i8 = try mod.function("tf_ink2_prep_i8"),
+             .prep_conv_kv = try mod.function("tf_ink2_prep_conv_kv"),
+@@ -230,6 +240,10 @@ pub const Kernels = struct {
+             .attn_splitk_w2_i8 = try mod.function("tf_ink2_attn_splitk_w2_i8"),
+             .attn_splitk_w1_i8 = try mod.function("tf_ink2_attn_splitk_w1_i8"),
+             .merge = try mod.function("tf_ink2_merge"),
++            .tph_pool_compact_i8 = try mod.function("tf_ink2_tph_pool_compact_i8"),
++            .tph_mark_done = try mod.function("tf_ink2_tph_mark_done"),
++            .tph_decode_splitk_i8 = try mod.function("tf_ink2_tph_decode_splitk_i8"),
++            .tph_merge = try mod.function("tf_ink2_tph_merge"),
+         };
+     }
+ 
+@@ -511,3 +525,147 @@ test {
+     try std.testing.expectEqual(@as(usize, 272), @sizeOf(PrepConvP5Args));
+     _ = @import("kernels_test.zig");
+ }
++
++/// Target-PHOTON compact chunk pooler + done-watermark update (runs BEFORE prep; CUDA-graph compatible).
++pub fn tphPoolCompactI8(
++    k: *const Kernels,
++    s: cuda.Stream,
++    r: Rows,
++    tc: TphCache,
++    weights_ptr: u64,
++    loc_ring: u32,
++    crs_ring: u32,
++    g_idx: u32,
++    chunk_size: u32,
++    w_loc: u32,
++    sink_tokens: u32,
++    max_seg_rows: usize,
++) !void {
++    const chunk_ctas: u32 = if (max_seg_rows <= 16) 4 else @intCast(@min((max_seg_rows + chunk_size - 1) / chunk_size + 2, 256));
++    var a: cuda.Args = .{};
++    a.add(tc.loc_k);
++    a.add(tc.loc_v);
++    a.add(tc.crs_k);
++    a.add(tc.crs_v);
++    a.add(tc.meta_done);
++    a.add(r.segs);
++    a.add(weights_ptr);
++    a.add(int(r.kv_heads));
++    a.add(int(loc_ring));
++    a.add(int(crs_ring));
++    a.add(int(g_idx));
++    a.add(int(chunk_size));
++    a.add(int(w_loc));
++    a.add(int(sink_tokens));
++    try go(k.tph_pool_compact_i8, s, .{ .x = chunk_ctas, .y = r.kv_heads, .z = r.streams }, 128, &a);
++    var m_args: cuda.Args = .{};
++    m_args.add(tc.meta_done);
++    m_args.add(r.segs);
++    m_args.add(int(chunk_size));
++    m_args.add(int(w_loc));
++    try go(k.tph_mark_done, s, .{ .x = r.streams }, 1, &m_args);
++}
++
++/// Target-PHOTON split-K decode / window / batched INT8 attention + merge (0 register spills, CUDA-graph compatible).
++pub fn tphAttendDecodeI8(
++    k: *const Kernels,
++    s: cuda.Stream,
++    r: Rows,
++    tc: TphCache,
++    loc_ring: u32,
++    crs_ring: u32,
++    chunk_size: u32,
++    w_loc: u32,
++    sink_tokens: u32,
++    n_parts: u32,
++    q: u64,
++    rel_prep: u64,
++    rel_proj: u64,
++    part_o: u64,
++    part_ml: u64,
++    sink: u64,
++    gate: u64,
++    out: u64,
++) !void {
++    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
++    const log_c: f32 = @log(@as(f32, @floatFromInt(chunk_size)));
++    const np: u32 = @max(n_parts, 1);
++    var a: cuda.Args = .{};
++    a.add(q);
++    a.add(tc.loc_k);
++    a.add(tc.loc_v);
++    a.add(tc.crs_k);
++    a.add(tc.crs_v);
++    a.add(rel_prep);
++    a.add(rel_proj);
++    a.add(r.pos);
++    a.add(r.seg_of);
++    a.add(r.segs);
++    a.add(part_o);
++    a.add(part_ml);
++    a.add(int(r.heads));
++    a.add(int(r.kv_heads));
++    a.add(int(loc_ring));
++    a.add(int(crs_ring));
++    a.add(int(chunk_size));
++    a.add(int(w_loc));
++    a.add(int(sink_tokens));
++    a.add(int(np));
++    a.add(scale);
++    a.add(log_c);
++    try go(k.tph_decode_splitk_i8, s, .{ .x = r.rows, .y = r.kv_heads, .z = np + 1 }, 128, &a);
++
++    var ma: cuda.Args = .{};
++    ma.add(part_o);
++    ma.add(part_ml);
++    ma.add(sink);
++    ma.add(gate);
++    ma.add(out);
++    ma.add(int(np + 1));
++    try go(k.tph_merge, s, .{ .x = r.rows * r.heads }, 128, &ma);
++}
++
++/// Target-PHOTON two-phase (coarse + local) BF16 Tensor-Core prompt attention (4w, 32k, 48 KiB SMEM, 0 spills).
++pub fn tphAttendPromptI8(
++    k: *const Kernels,
++    s: cuda.Stream,
++    r: Rows,
++    tc: TphCache,
++    loc_ring: u32,
++    crs_ring: u32,
++    chunk_size: u32,
++    w_loc: u32,
++    sink_tokens: u32,
++    q: u64,
++    rel_table: u64,
++    sink: u64,
++    gate: u64,
++    out: u64,
++) !void {
++    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
++    const log2_c: f32 = @log2(@as(f32, @floatFromInt(chunk_size)));
++    const group = r.heads / r.kv_heads;
++    const total_pairs = r.rows * group;
++    const gx: u32 = @intCast((total_pairs + 63) / 64);
++    var a: cuda.Args = .{};
++    a.add(q);
++    a.add(tc.loc_k);
++    a.add(tc.loc_v);
++    a.add(tc.crs_k);
++    a.add(tc.crs_v);
++    a.add(rel_table);
++    a.add(r.segs);
++    a.add(sink);
++    a.add(gate);
++    a.add(out);
++    a.add(int(r.heads));
++    a.add(int(r.kv_heads));
++    a.add(int(loc_ring));
++    a.add(int(crs_ring));
++    a.add(int(chunk_size));
++    a.add(int(w_loc));
++    a.add(int(sink_tokens));
++    a.add(scale);
++    a.add(log2_c);
++    try goShared(k.tph_prompt_i8, s, .{ .x = gx, .y = r.kv_heads }, 128, prompt_fast_shared, &a);
++}
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index 7431577..6133c73 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const config = @import("config.zig");
+ const plan_ = @import("plan.zig");
++const target_photon = @import("target_photon.zig");
+ 
+ /// Maximum prompt chunk size (high-VRAM GPUs); compact size (<= 32 GiB GPUs) halves SWA rings and cuts scratch ~4x.
+ pub const max_prompt_rows: u32 = 2048;
+@@ -84,6 +85,14 @@ pub const CacheLayout = struct {
+     n: u32,
+     bytes: u64,
+     kv_int8: bool = false,
++    tph_visit_mask: u8 = 0,
++    tph_chunk_size: u32 = 0,
++    tph_w_loc: u32 = 0,
++    tph_sink_tokens: u32 = 0,
++    tph_loc_ring: u32 = 0,
++    tph_crs_ring: u32 = 0,
++    tph_loc_half_bytes: u64 = 0,
++    tph_crs_half_bytes: u64 = 0,
+ 
+     pub fn init(c: *const config.Text, p: *const plan_.Plan, context: u32) !CacheLayout {
+         return initWithOpts(c, p, context, max_prompt_rows, false);
+@@ -96,24 +105,47 @@ pub const CacheLayout = struct {
+ 
+     /// Build a stream's 48-visit layout; `kv_int8` stores global K/V as per-head symmetric int8 + fp16 scale.
+     pub fn initWithOpts(c: *const config.Text, p: *const plan_.Plan, context: u32, max_rows: u32, kv_int8: bool) !CacheLayout {
++        return initWithSpec(c, p, context, max_rows, kv_int8, if (kv_int8) target_photon.activeSpec() else .{});
++    }
++
++    /// Build a stream's 48-visit layout with an explicit Target-PHOTON specification (active only when `kv_int8` is true).
++    pub fn initWithSpec(c: *const config.Text, p: *const plan_.Plan, context: u32, max_rows: u32, kv_int8: bool, tph_in: target_photon.Spec) !CacheLayout {
+         if (context == 0 or context > c.max_context or p.n_visits != c.visitCount() or max_rows == 0 or max_rows > max_prompt_rows) return error.BadLoopCache;
+-        var out: CacheLayout = undefined;
+-        out.n = p.n_visits;
+-        out.bytes = 0;
+-        out.kv_int8 = kv_int8;
++        var out: CacheLayout = .{
++            .slots = undefined,
++            .n = p.n_visits,
++            .bytes = 0,
++            .kv_int8 = kv_int8,
++        };
++        const tph = if (kv_int8) tph_in else target_photon.Spec{};
++        if (tph.active) {
++            out.tph_visit_mask = tph.visit_mask;
++            out.tph_chunk_size = tph.chunk_size;
++            out.tph_w_loc = tph.w_loc;
++            out.tph_sink_tokens = tph.sink_tokens;
++            out.tph_loc_ring = target_photon.loc_ring;
++            out.tph_crs_ring = tph.coarseRing(context);
++            const hb: u64 = @as(u64, c.global.dim) + 2;
++            out.tph_loc_half_bytes = std.mem.alignForward(u64, @as(u64, out.tph_loc_ring) * @as(u64, c.global.kv) * hb, 256);
++            out.tph_crs_half_bytes = std.mem.alignForward(u64, @as(u64, out.tph_crs_ring) * @as(u64, c.global.kv) * hb, 256);
++        }
+         const conv_values = 3 * (2 * @as(u64, c.local.kv * c.local.dim) + 2 * @as(u64, c.hidden));
+         for (p.visits[0..p.n_visits], 0..) |visit, i| {
+             const layer = p.layers[visit.layer];
+             const rows: u32 = @min(max_rows, context);
+-            const tokens = if (layer.kind == .global)
+-                std.mem.alignForward(u32, context, 64)
+-            else
+-                std.mem.alignForward(u32, c.window + rows - 1, 64);
+-            const head_bytes: u64 = if (layer.kind == .global and kv_int8)
+-                @as(u64, layer.heads.dim) + 2
+-            else
+-                @as(u64, layer.heads.dim) * 2;
+-            const kv = try std.math.mul(u64, tokens, 2 * @as(u64, layer.heads.kv) * head_bytes);
++            const kv: u64 = if (layer.kind == .global and kv_int8 and tph.isCompressedVisit(@intCast(i)))
++                2 * out.tph_loc_half_bytes + 2 * out.tph_crs_half_bytes + target_photon.meta_bytes
++            else blk: {
++                const tokens = if (layer.kind == .global)
++                    std.mem.alignForward(u32, context, 64)
++                else
++                    std.mem.alignForward(u32, c.window + rows - 1, 64);
++                const head_bytes: u64 = if (layer.kind == .global and kv_int8)
++                    @as(u64, layer.heads.dim) + 2
++                else
++                    @as(u64, layer.heads.dim) * 2;
++                break :blk try std.math.mul(u64, tokens, 2 * @as(u64, layer.heads.kv) * head_bytes);
++            };
+             // The recurrence rounds each site then widens its complete state to FP32 before the FMAs.
+             const conv = try std.math.mul(u64, conv_values, 4);
+             out.slots[i] = .{ .kv_offset = out.bytes, .kv_bytes = kv, .conv_offset = 0, .conv_bytes = conv };
+@@ -131,6 +163,12 @@ pub const CacheLayout = struct {
+     pub fn at(l: *const CacheLayout, visit: u32) SnapshotSlot {
+         return l.slots[visit];
+     }
++
++    pub fn isTphVisit(l: *const CacheLayout, visit: u32) bool {
++        if (l.tph_visit_mask == 0 or visit < 5 or (visit - 5) % 6 != 0) return false;
++        const g_idx: u32 = (visit - 5) / 6;
++        return g_idx < 8 and ((l.tph_visit_mask >> @intCast(g_idx)) & 1) != 0;
++    }
+ };
+ 
+ /// The serial lane adapter's admission rule. One request occupies one complete 48-visit stream.
+@@ -282,3 +320,62 @@ test "global INT8 KV stores 16.25 KiB per token and keeps 256-byte visit alignme
+     try std.testing.expectEqual(@as(u32, 512), selectPromptRowsForBudgetOpts(&c.text, &p, 200_000, 1, false, 24 * gib, 7 * gib, null, false));
+     try std.testing.expectEqual(@as(u32, 2048), selectPromptRowsForBudgetOpts(&c.text, &p, 200_000, 1, false, 24 * gib, 7 * gib, null, true));
+ }
++
++test "Target-PHOTON lossless and balanced profiles shrink 256K and 1M stream layouts cleanly" {
++    const config_test = @import("config_test.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var why: config.Why = .{};
++    const c = try config.parse(arena.allocator(), config_test.mini, &why);
++    var precisions: [24]plan_.Precision = @splat(.nvfp4);
++    const p = try plan_.build(&c.text, &precisions);
++
++    const spec_loss: target_photon.Spec = .{
++        .active = true,
++        .profile = .lossless,
++        .visit_mask = target_photon.lossless_visit_mask,
++        .chunk_size = 8,
++        .w_loc = 1024,
++        .sink_tokens = 64,
++        .head_mask = target_photon.lossless_head_mask,
++    };
++    const spec_bal: target_photon.Spec = .{
++        .active = true,
++        .profile = .balanced,
++        .visit_mask = target_photon.balanced_visit_mask,
++        .chunk_size = 8,
++        .w_loc = 1024,
++        .sink_tokens = 64,
++        .head_mask = target_photon.balanced_head_mask,
++    };
++
++    const off_256k = try CacheLayout.initWithSpec(&c.text, &p, 262_144, max_prompt_rows, true, .{});
++    const loss_256k = try CacheLayout.initWithSpec(&c.text, &p, 262_144, max_prompt_rows, true, spec_loss);
++    const bal_256k = try CacheLayout.initWithSpec(&c.text, &p, 262_144, max_prompt_rows, true, spec_bal);
++    const bf16_256k = try CacheLayout.initWithSpec(&c.text, &p, 262_144, max_prompt_rows, false, spec_bal);
++
++    try std.testing.expectEqual(@as(u8, 0), bf16_256k.tph_visit_mask);
++    const save_256k = off_256k.at(5).kv_bytes - loss_256k.at(11).kv_bytes;
++    try std.testing.expectEqual(@as(u64, 4643), off_256k.bytes / (1024 * 1024));
++    try std.testing.expectEqual(off_256k.bytes - 3 * save_256k, loss_256k.bytes);
++    try std.testing.expectEqual(off_256k.bytes - 4 * save_256k, bal_256k.bytes);
++    try std.testing.expectEqual(@as(u64, 3303), loss_256k.bytes / (1024 * 1024));
++    try std.testing.expectEqual(@as(u64, 2856), bal_256k.bytes / (1024 * 1024));
++
++    const off_1m = try CacheLayout.initWithSpec(&c.text, &p, 1_048_576, max_prompt_rows, true, .{});
++    const loss_1m = try CacheLayout.initWithSpec(&c.text, &p, 1_048_576, max_prompt_rows, true, spec_loss);
++    const bal_1m = try CacheLayout.initWithSpec(&c.text, &p, 1_048_576, max_prompt_rows, true, spec_bal);
++    const save_1m = off_1m.at(5).kv_bytes - loss_1m.at(11).kv_bytes;
++    try std.testing.expectEqual(@as(u64, 17123), off_1m.bytes / (1024 * 1024));
++    try std.testing.expectEqual(off_1m.bytes - 3 * save_1m, loss_1m.bytes);
++    try std.testing.expectEqual(off_1m.bytes - 4 * save_1m, bal_1m.bytes);
++    try std.testing.expectEqual(@as(u64, 11688), loss_1m.bytes / (1024 * 1024));
++    try std.testing.expectEqual(@as(u64, 9876), bal_1m.bytes / (1024 * 1024));
++
++    for ([_]CacheLayout{ loss_256k, bal_256k }) |lay| {
++        for (0..lay.n) |v| {
++            const s = lay.at(@intCast(v));
++            try std.testing.expectEqual(@as(u64, 0), s.kv_offset % 256);
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/loop_engine.zig b/zig/src/families/inkling2/loop_engine.zig
+index f1e17cc..8d99991 100644
+--- a/zig/src/families/inkling2/loop_engine.zig
++++ b/zig/src/families/inkling2/loop_engine.zig
+@@ -16,6 +16,7 @@ const loop_fitq = @import("loop_fitq.zig");
+ const fitq_fuse = @import("loop_fitq_fuse.zig");
+ const loop_snapshot = @import("loop_snapshot.zig");
+ const loop_slots = @import("loop_slots.zig");
++const target_photon = @import("target_photon.zig");
+ 
+ const GraphKind = enum(u64) { decode = 1, window = 2, batch = 3 };
+ 
+@@ -178,6 +179,7 @@ pub const Model = struct {
+     recorded_row0: [max_slots]usize = @splat(0),
+     s: Scratch = undefined,
+     taps_buf: ?cuda.DeviceBuffer = null,
++    tph_weights: ?cuda.DeviceBuffer = null,
+     fitq: ?loop_fitq.Scratch = null,
+     graphs: cuda.step_graph.Cache(GraphKind, "inkling2") = .{},
+     reserve_stride: u32 = 0,
+@@ -236,12 +238,34 @@ pub const Model = struct {
+             attention.Layer.sliding(m.w.c.text.window, @intCast(@min(m.prompt_rows, m.context)));
+     }
+ 
++    pub fn visitGeometry(m: *const Model, visit: u32, layer: u32) attention.Layer {
++        if (m.layout.isTphVisit(visit)) {
++            var g = attention.Layer.global(@intCast(m.context));
++            g.ring = m.layout.tph_loc_ring;
++            return g;
++        }
++        return m.layerGeometry(layer);
++    }
++
+     pub fn cacheOfSlot(m: *const Model, slot_idx: usize, visit: u32) attention.Cache {
+         const slot = m.layout.at(visit);
+         const base = m.slotBaseAt(slot_idx) + slot.kv_offset;
++        if (m.layout.isTphVisit(visit)) {
++            return .{ .k = base, .v = base + m.layout.tph_loc_half_bytes };
++        }
+         return .{ .k = base, .v = base + slot.kv_bytes / 2 };
+     }
+ 
++    pub fn tphCacheOfSlot(m: *const Model, slot_idx: usize, visit: u32) attention.TphCache {
++        const slot = m.layout.at(visit);
++        const base = m.slotBaseAt(slot_idx) + slot.kv_offset;
++        const loc_v = base + m.layout.tph_loc_half_bytes;
++        const crs_k = loc_v + m.layout.tph_loc_half_bytes;
++        const crs_v = crs_k + m.layout.tph_crs_half_bytes;
++        const meta = crs_v + m.layout.tph_crs_half_bytes;
++        return .{ .loc_k = base, .loc_v = loc_v, .crs_k = crs_k, .crs_v = crs_v, .meta_done = meta };
++    }
++
+     pub fn cacheOf(m: *const Model, visit: u32) attention.Cache {
+         return m.cacheOfSlot(m.slot, visit);
+     }
+@@ -385,6 +409,12 @@ pub const Model = struct {
+             m.fitq = try loop_fitq.Scratch.init(gpa, d, &k.fitq.?.fitq, fw, &c, .{ .q_raw = m.s.q_raw, .k_raw = m.s.k_raw, .v_raw = m.s.v_raw, .rel_raw = m.s.rel_raw, .gate = m.s.gate, .attn_out = m.s.attn_out }, @intCast(rows), round_rows);
+         }
+         errdefer if (m.fitq) |*fs| fs.deinit();
++        if (m.layout.tph_visit_mask != 0) {
++            m.tph_weights = try target_photon.loadWeights(d);
++        } else if (!kv_int8 and target_photon.configuredPath() != null) {
++            std.log.warn("inkling2: TF_INKLING2_TARGET_PHOTON requires --kv-cache int8; running stock BF16 KV", .{});
++        }
++        errdefer if (m.tph_weights) |*tw| tw.free();
+         try m.addSlots(s, 1);
+         return m;
+     }
+@@ -412,6 +442,7 @@ pub const Model = struct {
+     pub fn deinit(m: *Model) void {
+         m.graphs.clear();
+         m.clearTaps();
++        if (m.tph_weights) |*tw| { tw.free(); m.tph_weights = null; }
+         if (m.fitq) |*fs| fs.deinit();
+         m.deinitBuffers();
+         for (m.slots[0..m.n_slots]) |*slot| {
+@@ -428,6 +459,14 @@ pub const Model = struct {
+ 
+     pub fn reset(m: *const Model, s: cuda.Stream) !void {
+         try m.zeros(s, m.slotBase() + m.layout.at(0).conv_offset, m.layout.bytes - m.layout.at(0).conv_offset);
++        if (m.layout.tph_visit_mask != 0) {
++            for (0..m.w.p.n_visits) |v| {
++                if (m.layout.isTphVisit(@intCast(v))) {
++                    const tc = m.tphCacheOfSlot(m.slot, @intCast(v));
++                    try m.zeros(s, tc.meta_done, target_photon.meta_bytes);
++                }
++            }
++        }
+     }
+ 
+     pub fn rewind(m: *const Model, k: *const Kernels, s: cuda.Stream, kept: usize) !void {
+@@ -484,7 +523,7 @@ pub const Model = struct {
+         const decode_global = (rows == 1 or (p5_opt and rows <= window_rows)) and (if (m.reserve_stride != 0) !m.reserve_decode_splitk else if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
+         if (decodeGraphOn() and hoist_tiles and rows <= window_rows) {
+             try m.graphs.begin(m.gpa, if (rows == 1) .decode else .window);
+-            for ([_]u64{ rows, head0, heads, @intFromBool(record), m.slot, global_stride, @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
++            for ([_]u64{ rows, head0, heads, @intFromBool(record), m.slot, global_stride, @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8), @intFromBool(m.layout.tph_visit_mask != 0 and max_pos >= m.layout.tph_w_loc) }) |w| try m.graphs.word(w);
+             if (try m.graphs.run(s, step)) return;
+         }
+         try step.prepare();
+@@ -537,7 +576,7 @@ pub const Model = struct {
+         const decode_global = (rows == batch.len) and (if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
+         if (decodeGraphOn()) {
+             try m.graphs.begin(m.gpa, .batch);
+-            for ([_]u64{ rows, batch.len, n_tiles, max_seg_rows, global_stride, @intFromBool(loop_opt), @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
++            for ([_]u64{ rows, batch.len, n_tiles, max_seg_rows, global_stride, @intFromBool(loop_opt), @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8), @intFromBool(m.layout.tph_visit_mask != 0 and max_pos >= m.layout.tph_w_loc) }) |w| try m.graphs.word(w);
+             if (try m.graphs.run(s, step)) return;
+         }
+         try step.prepare();
+diff --git a/zig/src/families/inkling2/loop_forward.zig b/zig/src/families/inkling2/loop_forward.zig
+index 588bd1c..f6e2911 100644
+--- a/zig/src/families/inkling2/loop_forward.zig
++++ b/zig/src/families/inkling2/loop_forward.zig
+@@ -166,7 +166,8 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+             else try ops.rowdotOpt(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, false, loop_opt);
+         }
+ 
+-        const geometry = m.layerGeometry(visit.layer);
++        const is_tph = g_i8 and m.layout.isTphVisit(visit.cache_slot);
++        const geometry = m.visitGeometry(visit.cache_slot, visit.layer);
+         const cache = if (multi) m.cacheOfSlot(0, visit.cache_slot) else m.cacheOf(visit.cache_slot);
+         const dynamic = layer.kind == .global;
+         if (dynamic) {
+@@ -207,6 +208,11 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+         const stride = if (layer.kind == .global) global_stride else attention.slotsFor(geometry, m.context);
+         const part_capacity = m.prompt_rows * layer.heads.q * (if (layer.kind == .global) global_cap_stride else stride);
+         const r: attention.Rows = .{ .rows = @intCast(rows), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = m.s.segs, .tiles = m.s.tiles, .n_tiles = n_tiles, .last_pos = @intCast(max_pos), .streams = @intCast(streams), .max_seg_rows = @intCast(max_seg_rows), .kv_i8 = g_i8 };
++        if (is_tph) {
++            const tph_cache = if (multi) m.tphCacheOfSlot(0, visit.cache_slot) else m.tphCacheOfSlot(m.slot, visit.cache_slot);
++            const g_idx: u32 = (visit.cache_slot - 5) / 6;
++            try attention.tphPoolCompactI8(&k.attn, s, r, tph_cache, m.tph_weights.?.ptr, m.layout.tph_loc_ring, m.layout.tph_crs_ring, g_idx, m.layout.tph_chunk_size, m.layout.tph_w_loc, m.layout.tph_sink_tokens, max_seg_rows);
++        }
+         const prep: attention.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = @floatFromInt(c.log_floor), .alpha = c.log_alpha, .eps = c.eps };
+         if (fuse_pkv or fuse_pkv_pf) {
+             const pka: attention.PrepConvArgs = .{ .q_raw = m.s.q_raw, .k_raw = m.s.k_raw, .v_raw = m.s.v_raw, .rel_raw = m.s.rel_raw, .q_scale = lw.attn.q_scale, .rel_scale = lw.attn.rel_scale, .k_w = lw.attn.k_conv, .v_w = lw.attn.v_conv, .k_dyn = if (dynamic) m.s.k_dynamic else 0, .v_dyn = if (dynamic) m.s.v_dynamic else 0, .k_state = k_st, .v_state = v_st, .rpos = r.pos, .rseg = r.seg_of, .segs = r.segs, .conv_segs = csegs, .q_out = m.s.q_prepared, .rel_out = m.s.rel_prepared, .kc = cache.k, .vc = cache.v, .state_stride = cstride, .heads = @intCast(r.heads), .kv_heads = @intCast(r.kv_heads), .ring = @intCast(geometry.ring), .global = @intFromBool(geometry.tau), .qk_clip = prep.qk_clip, .rel_clip = prep.rel_clip, .floor_pos = prep.floor, .alpha = prep.alpha, .eps = prep.eps };
+@@ -233,6 +239,19 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+             } else if (fuse_pkv_sink) try attention.prepConvKvSink(&k.attn, s, r, pka, u_q, lw.attn.sink, m.s.sink)
+             else try attention.prepConvKv(&k.attn, s, r, pka);
+         } else try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
++        if (is_tph and max_pos >= m.layout.tph_w_loc) {
++            const tph_cache = if (multi) m.tphCacheOfSlot(0, visit.cache_slot) else m.tphCacheOfSlot(m.slot, visit.cache_slot);
++            if (!multi and rows > window_rows) {
++                if (loop_opt) {
++                    try attention.relTableOpt(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table, p3_opt);
++                } else try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
++                try attention.tphAttendPromptI8(&k.attn, s, r, tph_cache, m.layout.tph_loc_ring, m.layout.tph_crs_ring, m.layout.tph_chunk_size, m.layout.tph_w_loc, m.layout.tph_sink_tokens, m.s.q_prepared, m.s.rel_table, m.s.sink, m.s.gate, m.s.attn_heads);
++            } else {
++                const max_np: u32 = @max(@min(@as(u32, 32), global_cap_stride -| 1), 1);
++                const np: u32 = @min(@max(stride, 1), max_np);
++                try attention.tphAttendDecodeI8(&k.attn, s, r, tph_cache, m.layout.tph_loc_ring, m.layout.tph_crs_ring, m.layout.tph_chunk_size, m.layout.tph_w_loc, m.layout.tph_sink_tokens, np, m.s.q_prepared, m.s.rel_prepared, lw.attn.rel_proj, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
++            }
++        } else {
+         const decode_global_ok = if (m.reserve_stride != 0) !m.reserve_decode_splitk else if (longctx_opt) max_pos < attention.global_sub else global_stride == 1;
+         const prompt_p5_ok = p5_opt and r.streams == 1 and (r.heads / r.kv_heads) >= 3 and ((geometry.window > 0 and loop_opt and r.rows >= 64) or (geometry.window == 0 and !attention.split(r, stride, part_capacity) and (stride == 1 or r.rows >= 64)));
+         if (p5_opt and ((rows == streams and rows <= window_rows) or single_stream_win or (streams > 1 and max_seg_rows <= window_rows)) and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+@@ -247,6 +266,7 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+             } else try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+             try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads, loop_opt, p3_opt, longctx_opt);
+         }
++        }
+         if (m.w.fitq) |*fw| {
+             try loop_fitq.forwardWo(&k.fitq.?.fitq, &k.glue, s, &m.fitq.?, visit.layer, fw.layers[visit.layer].wo, m.s.attn_heads, m.s.attn_out, rows, h, q_width, p4_opt);
+         } else try ops.rowdot(&k.glue, s, m.s.attn_heads, lw.attn.wo, m.s.attn_out, rows, h, q_width, true, false);
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index fb98d80..684a2a5 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -216,7 +216,8 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+         else if (p3_opt and rows <= window_rows) try ops.rowdotP3(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, 0)
+         else try ops.rowdotOpt(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, false, loop_opt);
+ 
+-        const geometry = m.layerGeometry(visit.layer);
++        const is_tph = m.kv_int8 and layer.kind == .global and m.layout.isTphVisit(visit.cache_slot);
++        const geometry = m.visitGeometry(visit.cache_slot, visit.layer);
+         const dynamic = layer.kind == .global;
+         if (dynamic) {
+             if (p4_opt and rows <= window_rows and h == 2304) {
+@@ -267,16 +268,28 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+                 .kv_i8 = m.kv_int8 and layer.kind == .global,
+             };
+             const cache = m.cacheOfSlot(0, visit.cache_slot);
+-            const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(geometry, max_pos + 1) else base_stride;
++            const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(attention.Layer.global(@intCast(m.context)), max_pos + 1) else base_stride;
++            if (is_tph) {
++                const tph_cache = m.tphCacheOfSlot(0, visit.cache_slot);
++                const g_idx: u32 = (visit.cache_slot - 5) / 6;
++                try attention.tphPoolCompactI8(&k.attn, s, r, tph_cache, m.tph_weights.?.ptr, m.layout.tph_loc_ring, m.layout.tph_crs_ring, g_idx, m.layout.tph_chunk_size, m.layout.tph_w_loc, m.layout.tph_sink_tokens, max_seg_rows);
++            }
+             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw, m.s.k_conv, m.s.v_conv, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
+-            const decode_global_ok = if (longctx_opt) max_pos < attention.global_sub else stride == 1;
+-            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+-                try attention.attendDecodeP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
++            if (is_tph and max_pos >= m.layout.tph_w_loc) {
++                const tph_cache = m.tphCacheOfSlot(0, visit.cache_slot);
++                const max_np: u32 = @max(@min(@as(u32, 32), global_cap_stride -| 1), 1);
++                const np: u32 = @min(@max(stride, 1), max_np);
++                try attention.tphAttendDecodeI8(&k.attn, s, r, tph_cache, m.layout.tph_loc_ring, m.layout.tph_crs_ring, m.layout.tph_chunk_size, m.layout.tph_w_loc, m.layout.tph_sink_tokens, np, m.s.q_prepared, m.s.rel_prepared, lw.attn.rel_proj, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
+             } else {
+-                if (loop_opt) {
+-                    try attention.relTableOpt(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
+-                } else try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+-                try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads, loop_opt, false, longctx_opt);
++                const decode_global_ok = if (longctx_opt) max_pos < attention.global_sub else stride == 1;
++                if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
++                    try attention.attendDecodeP5(&k.attn, s, r, geometry, m.s.q_prepared, cache, m.s.rel_prepared, lw.attn.rel_proj, m.s.sink, m.s.gate, m.s.attn_heads);
++                } else {
++                    if (loop_opt) {
++                        try attention.relTableOpt(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
++                    } else try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
++                    try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads, loop_opt, false, longctx_opt);
++                }
+             }
+         } else for (ps, 0..) |p, i| {
+             m.slot = p.slot;
+@@ -296,16 +309,28 @@ pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Cha
+             const cache = m.cacheOf(visit.cache_slot);
+             const q_prepared = m.s.q_prepared + r0 * q_width * 2;
+             const rel_prepared = m.s.rel_prepared + r0 * rel_width * 2;
+-            const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(geometry, p.p0 + p.n) else base_stride;
++            const stride = if (loop_opt and layer.kind == .global) attention.slotsFor(attention.Layer.global(@intCast(m.context)), p.p0 + p.n) else base_stride;
++            if (is_tph) {
++                const tph_cache = m.tphCacheOfSlot(m.slot, visit.cache_slot);
++                const g_idx: u32 = (visit.cache_slot - 5) / 6;
++                try attention.tphPoolCompactI8(&k.attn, s, r, tph_cache, m.tph_weights.?.ptr, m.layout.tph_loc_ring, m.layout.tph_crs_ring, g_idx, m.layout.tph_chunk_size, m.layout.tph_w_loc, m.layout.tph_sink_tokens, p.n);
++            }
+             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw + r0 * q_width * 2, m.s.k_conv + r0 * kv_width * 2, m.s.v_conv + r0 * kv_width * 2, m.s.rel_raw + r0 * rel_width * 2 }, .{ lw.attn.q_scale, lw.attn.rel_scale }, q_prepared, rel_prepared, cache);
+-            const decode_global_ok = if (longctx_opt) (p.p0 + p.n - 1) < attention.global_sub else stride == 1;
+-            if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
+-                try attention.attendDecodeP5(&k.attn, s, r, geometry, q_prepared, cache, rel_prepared, lw.attn.rel_proj, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2);
++            if (is_tph and (p.p0 + p.n - 1) >= m.layout.tph_w_loc) {
++                const tph_cache = m.tphCacheOfSlot(m.slot, visit.cache_slot);
++                const max_np: u32 = @max(@min(@as(u32, 32), global_cap_stride -| 1), 1);
++                const np: u32 = @min(@max(stride, 1), max_np);
++                try attention.tphAttendDecodeI8(&k.attn, s, r, tph_cache, m.layout.tph_loc_ring, m.layout.tph_crs_ring, m.layout.tph_chunk_size, m.layout.tph_w_loc, m.layout.tph_sink_tokens, np, q_prepared, rel_prepared, lw.attn.rel_proj, m.s.part_o, m.s.part_ml, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2);
+             } else {
+-                if (loop_opt) {
+-                    try attention.relTableOpt(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
+-                } else try attention.relTable(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+-                try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2, loop_opt, false, longctx_opt);
++                const decode_global_ok = if (longctx_opt) (p.p0 + p.n - 1) < attention.global_sub else stride == 1;
++                if (p5_opt and (layer.heads.q / layer.heads.kv) <= 4 and (layer.kind != .global or decode_global_ok)) {
++                    try attention.attendDecodeP5(&k.attn, s, r, geometry, q_prepared, cache, rel_prepared, lw.attn.rel_proj, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2);
++                } else {
++                    if (loop_opt) {
++                        try attention.relTableOpt(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table, false);
++                    } else try attention.relTable(&k.attn, s, r, rel_prepared, lw.attn.rel_proj, m.s.rel_table);
++                    try attention.attendP3SplitK(&k.attn, s, r, geometry, stride, part_capacity, q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + r0 * layer.heads.q * 2, m.s.gate + r0 * q_width * 2, m.s.attn_heads + r0 * q_width * 2, loop_opt, false, longctx_opt);
++                }
+             }
+         }
+         if (m.w.fitq) |*fw| {
+diff --git a/zig/src/families/inkling2/loop_snapshot.zig b/zig/src/families/inkling2/loop_snapshot.zig
+index 587bb5a..32e232b 100644
+--- a/zig/src/families/inkling2/loop_snapshot.zig
++++ b/zig/src/families/inkling2/loop_snapshot.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const engine = @import("loop_engine.zig");
++const target_photon = @import("target_photon.zig");
+ 
+ pub const Saved = struct {
+     at: u32,
+@@ -9,32 +10,101 @@ pub const Saved = struct {
+     passes: u32,
+     hidden: u32,
+     kv_int8: bool = false,
++    tph_visit_mask: u8 = 0,
+     buf: cuda.DeviceBuffer,
+ };
+ 
++fn tphCoarseCount(m: *const engine.Model, at: usize) usize {
++    const w_loc = m.layout.tph_w_loc;
++    const c_sz = m.layout.tph_chunk_size;
++    const sink = m.layout.tph_sink_tokens;
++    if (at < w_loc or c_sz == 0) return 0;
++    const end_g: usize = (at - w_loc) / c_sz;
++    const sink_g: usize = sink / c_sz;
++    return if (end_g <= sink_g) end_g * c_sz else sink + (end_g - sink_g);
++}
++
+ /// Compact bytes for all valid K/V rows and every convolution state of all 48 visits.
+ pub fn snapshotBytes(m: *const engine.Model, at: usize) u64 {
+     var bytes = m.layout.bytes - m.layout.at(0).conv_offset;
+     for (0..m.w.p.n_visits) |v| {
+-        const layer = m.w.p.at(m.w.p.visits[v].layer);
++        const visit = m.w.p.visits[v];
++        const layer = m.w.p.at(visit.layer);
+         const global = layer.kind == .global;
+-        const count = if (global) at else @min(at, m.w.c.text.window - 1);
+         const hb: u64 = if (global and m.kv_int8) @as(u64, layer.heads.dim) + 2 else @as(u64, layer.heads.dim) * 2;
+         const row = @as(u64, layer.heads.kv) * hb;
+-        bytes += 2 * count * row;
++        if (global and m.kv_int8 and m.layout.isTphVisit(visit.cache_slot)) {
++            const loc_n: u64 = @min(at, m.layout.tph_loc_ring);
++            const crs_n: u64 = tphCoarseCount(m, at);
++            bytes += 2 * (loc_n + crs_n) * row + target_photon.meta_bytes;
++        } else {
++            const count = if (global) at else @min(at, m.w.c.text.window - 1);
++            bytes += 2 * count * row;
++        }
+     }
+     return bytes;
+ }
+ 
++fn copyI8Ring(m: *const engine.Model, s: cuda.Stream, saved_ptr: u64, off: *usize, k_or_v: u64, kv_heads: usize, ring: usize, rb: usize, first: usize, at: usize, out: bool) !void {
++    for (0..kv_heads) |head| {
++        const base = k_or_v + head * ring * rb;
++        var pos = first;
++        while (pos < at) {
++            const row = pos % ring;
++            const n = @min(at - pos, ring - row);
++            const dev = base + row * rb;
++            const src = if (out) dev else saved_ptr + off.*;
++            const dst = if (out) saved_ptr + off.* else dev;
++            try m.copy(s, dst, src, n * rb);
++            off.* += n * rb;
++            pos += n;
++        }
++        const sbase = k_or_v + kv_heads * ring * rb + head * ring * 2;
++        var spos = first;
++        while (spos < at) {
++            const row = spos % ring;
++            const n = @min(at - spos, ring - row);
++            const dev = sbase + row * 2;
++            const src = if (out) dev else saved_ptr + off.*;
++            const dst = if (out) saved_ptr + off.* else dev;
++            try m.copy(s, dst, src, n * 2);
++            off.* += n * 2;
++            spos += n;
++        }
++    }
++}
++
+ fn copyState(m: *const engine.Model, s: cuda.Stream, saved: *const Saved, out: bool) !void {
+     const at: usize = saved.at;
+     var off: usize = 0;
+     for (0..m.w.p.n_visits) |v| {
+         const visit = m.w.p.visits[v];
+         const layer = m.w.p.at(visit.layer);
+-        const geometry = m.layerGeometry(visit.layer);
+         const global = layer.kind == .global;
+         const use_i8 = global and m.kv_int8;
++        if (use_i8 and m.layout.isTphVisit(visit.cache_slot)) {
++            const tc = m.tphCacheOfSlot(m.slot, visit.cache_slot);
++            const rb: usize = layer.heads.dim;
++            const loc_ring: usize = m.layout.tph_loc_ring;
++            const crs_ring: usize = m.layout.tph_crs_ring;
++            const loc_count: usize = @min(at, loc_ring);
++            const loc_first: usize = at - loc_count;
++            const crs_count: usize = tphCoarseCount(m, at);
++            for ([2]u64{ tc.loc_k, tc.loc_v }) |kvp| {
++                try copyI8Ring(m, s, saved.buf.ptr, &off, kvp, layer.heads.kv, loc_ring, rb, loc_first, at, out);
++            }
++            if (crs_count > 0) {
++                for ([2]u64{ tc.crs_k, tc.crs_v }) |kvp| {
++                    try copyI8Ring(m, s, saved.buf.ptr, &off, kvp, layer.heads.kv, crs_ring, rb, 0, crs_count, out);
++                }
++            }
++            const src_m = if (out) tc.meta_done else saved.buf.ptr + off;
++            const dst_m = if (out) saved.buf.ptr + off else tc.meta_done;
++            try m.copy(s, dst_m, src_m, target_photon.meta_bytes);
++            off += target_photon.meta_bytes;
++            continue;
++        }
++        const geometry = m.layerGeometry(visit.layer);
+         const rb: usize = if (use_i8) layer.heads.dim else @as(usize, layer.heads.dim) * 2;
+         const count = if (global) at else @min(at, m.w.c.text.window - 1);
+         const first = at - count;
+@@ -79,7 +149,7 @@ pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
+     const saved = try gpa.create(Saved);
+     errdefer gpa.destroy(saved);
+     const lp = m.w.c.text.loop.?;
+-    saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .kv_int8 = m.kv_int8, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
++    saved.* = .{ .at = at, .visits = m.w.p.n_visits, .passes = lp.passes, .hidden = m.w.c.text.hidden, .kv_int8 = m.kv_int8, .tph_visit_mask = m.layout.tph_visit_mask, .buf = try cuda.DeviceBuffer.alloc(m.d, @intCast(@max(snapshotBytes(m, at), 256))) };
+     errdefer saved.buf.free();
+     try copyState(m, s, saved, true);
+     return saved;
+@@ -87,7 +157,7 @@ pub fn save(m: *const engine.Model, s: cuda.Stream, at: u32) !*Saved {
+ 
+ pub fn restore(m: *const engine.Model, s: cuda.Stream, saved: *const Saved) !void {
+     const lp = m.w.c.text.loop.?;
+-    if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden or saved.kv_int8 != m.kv_int8)
++    if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden or saved.kv_int8 != m.kv_int8 or saved.tph_visit_mask != m.layout.tph_visit_mask)
+         return error.StateOfAnotherModel;
+     if (saved.at == 0 or saved.at > m.context or saved.buf.len < snapshotBytes(m, saved.at)) return error.BadLoopSnapshot;
+     try copyState(m, s, saved, false);
+diff --git a/zig/src/families/inkling2/target_photon.zig b/zig/src/families/inkling2/target_photon.zig
+new file mode 100644
+index 0000000..d17a431
+--- /dev/null
++++ b/zig/src/families/inkling2/target_photon.zig
+@@ -0,0 +1,250 @@
++//! Opt-in Target-PHOTON compact INT8 KV sidecar specification, profile selection, and GPU weight loader.
++const std = @import("std");
++const cuda = @import("cuda");
++const sys = @import("sys");
++
++pub const loc_ring: u32 = 4096;
++pub const head_weight_stride: usize = 100352;
++pub const n_heads_total: usize = 64;
++pub const payload_bytes: usize = n_heads_total * head_weight_stride;
++pub const meta_bytes: u64 = 256;
++
++/// Verified C=8 visit masks on frozen Inkling-2-Mini (global visits g0..g7 = cache slots 5,11,17,23,29,35,41,47):
++/// - lossless (0x2a): g1, g3, g5 (all 3 passes of Layer 11; 3/8 global visits compressed, 100% 248K gate parity)
++/// - balanced (0x6c): g2, g3, g5, g6 (4 inner global visits compressed; 15x256K / 4x1M on 64 GB)
++pub const lossless_visit_mask: u8 = 0x2a;
++pub const balanced_visit_mask: u8 = 0x6c;
++pub const lossless_head_mask: u64 = 0x0000ff00ff00ff00;
++pub const balanced_head_mask: u64 = 0x00ffff00ffff0000;
++
++pub const Profile = enum {
++    lossless,
++    balanced,
++    file,
++
++    pub fn name(p: Profile) []const u8 {
++        return switch (p) {
++            .lossless => "lossless",
++            .balanced => "balanced",
++            .file => "file",
++        };
++    }
++
++    pub fn visitMask(p: Profile) ?u8 {
++        return switch (p) {
++            .lossless => lossless_visit_mask,
++            .balanced => balanced_visit_mask,
++            .file => null,
++        };
++    }
++
++    pub fn headMask(p: Profile) ?u64 {
++        return switch (p) {
++            .lossless => lossless_head_mask,
++            .balanced => balanced_head_mask,
++            .file => null,
++        };
++    }
++};
++
++pub const Spec = struct {
++    active: bool = false,
++    profile: Profile = .file,
++    visit_mask: u8 = 0,
++    chunk_size: u32 = 8,
++    w_loc: u32 = 1024,
++    sink_tokens: u32 = 64,
++    head_mask: u64 = 0,
++
++    pub fn isCompressedVisit(s: Spec, cache_slot: u32) bool {
++        if (!s.active or s.visit_mask == 0) return false;
++        if (cache_slot < 5 or (cache_slot - 5) % 6 != 0) return false;
++        const g_idx: u32 = (cache_slot - 5) / 6;
++        if (g_idx >= 8) return false;
++        return ((s.visit_mask >> @intCast(g_idx)) & 1) != 0;
++    }
++
++    pub fn coarseRing(s: Spec, context: u32) u32 {
++        const chunks: u32 = (context + s.chunk_size - 1) / s.chunk_size;
++        return @intCast(std.mem.alignForward(usize, @as(usize, s.sink_tokens) + chunks, 64));
++    }
++
++    pub fn coarseCountAt(s: Spec, at: usize) usize {
++        if (at < s.w_loc) return 0;
++        const end_g: usize = (at - s.w_loc) / s.chunk_size;
++        const sink_g: usize = s.sink_tokens / s.chunk_size;
++        return if (end_g <= sink_g) end_g * s.chunk_size else s.sink_tokens + (end_g - sink_g);
++    }
++};
++
++pub fn configuredPath() ?[:0]const u8 {
++    const path = sys.getenv("TF_INKLING2_TARGET_PHOTON") orelse return null;
++    return if (path.len == 0) null else path;
++}
++
++pub fn parseProfile(raw: ?[]const u8) Profile {
++    const text = std.mem.trim(u8, raw orelse return .file, " \t\r\n");
++    if (text.len == 0) return .file;
++    if (std.ascii.eqlIgnoreCase(text, "lossless")) return .lossless;
++    if (std.ascii.eqlIgnoreCase(text, "balanced")) return .balanced;
++    if (std.ascii.eqlIgnoreCase(text, "file")) return .file;
++    return .file;
++}
++
++pub fn parseHeader(hdr: *const [64]u8, profile: Profile) ?Spec {
++    if (!std.mem.eql(u8, hdr[0..8], "TFINKPH1")) return null;
++    const ver = std.mem.readInt(u32, hdr[8..12], .little);
++    const c_sz = std.mem.readInt(u32, hdr[12..16], .little);
++    const w_loc = std.mem.readInt(u32, hdr[16..20], .little);
++    const sink_tok = std.mem.readInt(u32, hdr[20..24], .little);
++    const file_head_mask = std.mem.readInt(u64, hdr[24..32], .little);
++    const n_heads = std.mem.readInt(u32, hdr[40..44], .little);
++    const stride = std.mem.readInt(u32, hdr[44..48], .little);
++    if (ver != 1 or c_sz < 2 or c_sz > 8 or n_heads != n_heads_total or stride != head_weight_stride) return null;
++    if (sink_tok % c_sz != 0) return null;
++
++    var file_vmask: u8 = 0;
++    for (0..8) |g| {
++        if (((file_head_mask >> @intCast(g * 8)) & 0xff) == 0xff) {
++            file_vmask |= (@as(u8, 1) << @intCast(g));
++        }
++    }
++
++    const vmask = profile.visitMask() orelse file_vmask;
++    const head_mask = profile.headMask() orelse file_head_mask;
++    if (vmask == 0) return null;
++
++    return .{
++        .active = true,
++        .profile = profile,
++        .visit_mask = vmask,
++        .chunk_size = c_sz,
++        .w_loc = w_loc,
++        .sink_tokens = sink_tok,
++        .head_mask = head_mask,
++    };
++}
++
++var spec_inited: bool = false;
++var spec_cached: Spec = .{};
++
++pub fn activeSpec() Spec {
++    if (spec_inited) return spec_cached;
++    spec_inited = true;
++    const path = configuredPath() orelse return spec_cached;
++    const f = sys.c.fopen(path.ptr, "rb") orelse {
++        std.log.err("inkling2: TF_INKLING2_TARGET_PHOTON failed to open {s}", .{path});
++        return spec_cached;
++    };
++    defer _ = sys.c.fclose(f);
++    var hdr: [64]u8 = undefined;
++    if (sys.c.fread(&hdr, 1, 64, f) != 64) {
++        std.log.err("inkling2: TF_INKLING2_TARGET_PHOTON truncated header in {s}", .{path});
++        return spec_cached;
++    }
++    const profile = parseProfile(sys.getenv("TF_INKLING2_TARGET_PHOTON_PROFILE"));
++    const spec = parseHeader(&hdr, profile) orelse {
++        std.log.err("inkling2: TF_INKLING2_TARGET_PHOTON invalid header or empty mask in {s}", .{path});
++        return spec_cached;
++    };
++    spec_cached = spec;
++    std.log.info("inkling2: Target-PHOTON active ({s}, profile={s}, visits=0x{x:0>2}, C={d}, w_loc={d}, sink={d}, loc_ring={d})", .{
++        path, spec.profile.name(), spec.visit_mask, spec.chunk_size, spec.w_loc, spec.sink_tokens, loc_ring,
++    });
++    return spec_cached;
++}
++
++pub fn loadWeights(d: *const cuda.Driver) !?cuda.DeviceBuffer {
++    const spec = activeSpec();
++    if (!spec.active) return null;
++    const path = configuredPath() orelse return null;
++    const f = sys.c.fopen(path.ptr, "rb") orelse return error.TargetPhotonOpenFailed;
++    defer _ = sys.c.fclose(f);
++    var hdr: [64]u8 = undefined;
++    if (sys.c.fread(&hdr, 1, 64, f) != 64) return error.TargetPhotonBadHeader;
++    const host_buf = try std.heap.c_allocator.alloc(u8, payload_bytes);
++    defer std.heap.c_allocator.free(host_buf);
++    if (sys.c.fread(host_buf.ptr, 1, payload_bytes, f) != payload_bytes) return error.TargetPhotonTruncated;
++    var dev_buf = try cuda.DeviceBuffer.alloc(d, payload_bytes);
++    errdefer dev_buf.free();
++    try dev_buf.upload(0, host_buf);
++    return dev_buf;
++}
++
++fn testHeader(chunk_size: u32, w_loc: u32, sink_tokens: u32, head_mask: u64) [64]u8 {
++    var hdr: [64]u8 = @splat(0);
++    @memcpy(hdr[0..8], "TFINKPH1");
++    std.mem.writeInt(u32, hdr[8..12], 1, .little);
++    std.mem.writeInt(u32, hdr[12..16], chunk_size, .little);
++    std.mem.writeInt(u32, hdr[16..20], w_loc, .little);
++    std.mem.writeInt(u32, hdr[20..24], sink_tokens, .little);
++    std.mem.writeInt(u64, hdr[24..32], head_mask, .little);
++    std.mem.writeInt(u32, hdr[40..44], n_heads_total, .little);
++    std.mem.writeInt(u32, hdr[44..48], head_weight_stride, .little);
++    return hdr;
++}
++
++test "target_photon: parseProfile handles blank, case-insensitive, and trimmed inputs" {
++    const t = std.testing;
++    try t.expectEqual(Profile.file, parseProfile(null));
++    try t.expectEqual(Profile.file, parseProfile(""));
++    try t.expectEqual(Profile.file, parseProfile(" \t\n "));
++    try t.expectEqual(Profile.lossless, parseProfile("lossless"));
++    try t.expectEqual(Profile.lossless, parseProfile(" LOSSLESS\t"));
++    try t.expectEqual(Profile.balanced, parseProfile("balanced"));
++    try t.expectEqual(Profile.balanced, parseProfile("Balanced\r\n"));
++    try t.expectEqual(Profile.file, parseProfile("FILE"));
++}
++
++test "target_photon: single unified C=8 header resolves file, lossless, and balanced masks" {
++    const t = std.testing;
++    // Unified c8 sidecar stores lossless (0x2a) as its default file mask.
++    const hdr = testHeader(8, 1024, 64, lossless_head_mask);
++
++    const s_file = parseHeader(&hdr, .file).?;
++    try t.expect(s_file.active);
++    try t.expectEqual(Profile.file, s_file.profile);
++    try t.expectEqual(lossless_visit_mask, s_file.visit_mask);
++    try t.expectEqual(lossless_head_mask, s_file.head_mask);
++
++    const s_loss = parseHeader(&hdr, .lossless).?;
++    try t.expectEqual(Profile.lossless, s_loss.profile);
++    try t.expectEqual(@as(u8, 0x2a), s_loss.visit_mask);
++    for (0..48) |v| {
++        const expected = (v == 11 or v == 23 or v == 35);
++        try t.expectEqual(expected, s_loss.isCompressedVisit(@intCast(v)));
++    }
++
++    const s_bal = parseHeader(&hdr, .balanced).?;
++    try t.expectEqual(Profile.balanced, s_bal.profile);
++    try t.expectEqual(@as(u8, 0x6c), s_bal.visit_mask);
++    try t.expectEqual(balanced_head_mask, s_bal.head_mask);
++    for (0..48) |v| {
++        const expected = (v == 17 or v == 23 or v == 35 or v == 41);
++        try t.expectEqual(expected, s_bal.isCompressedVisit(@intCast(v)));
++    }
++
++    // Explicit profile overrides an all-ones header mask too.
++    const hdr_all = testHeader(8, 1024, 64, std.math.maxInt(u64));
++    try t.expectEqual(@as(u8, 0xff), parseHeader(&hdr_all, .file).?.visit_mask);
++    try t.expectEqual(@as(u8, 0x2a), parseHeader(&hdr_all, .lossless).?.visit_mask);
++    try t.expectEqual(@as(u8, 0x6c), parseHeader(&hdr_all, .balanced).?.visit_mask);
++}
++
++test "target_photon: parseHeader rejects malformed headers and empty file masks" {
++    const t = std.testing;
++    var bad_magic = testHeader(8, 1024, 64, lossless_head_mask);
++    bad_magic[0] = 'X';
++    try t.expect(parseHeader(&bad_magic, .lossless) == null);
++
++    const bad_c = testHeader(1, 1024, 64, lossless_head_mask);
++    try t.expect(parseHeader(&bad_c, .lossless) == null);
++
++    const bad_sink = testHeader(8, 1024, 60, lossless_head_mask);
++    try t.expect(parseHeader(&bad_sink, .lossless) == null);
++
++    const empty_mask = testHeader(8, 1024, 64, 0);
++    try t.expect(parseHeader(&empty_mask, .file) == null);
++    // Explicit profile still works on a sidecar whose default header mask is 0.
++    try t.expectEqual(@as(u8, 0x2a), parseHeader(&empty_mask, .lossless).?.visit_mask);
++}
+diff --git a/zig/src/platform/environment_fitq.zig b/zig/src/platform/environment_fitq.zig
+index dc32c0d..0d8ab71 100644
+--- a/zig/src/platform/environment_fitq.zig
++++ b/zig/src/platform/environment_fitq.zig
+@@ -13,6 +13,8 @@ pub const rules = [_]env.Rule{
+     .{ .name = "TF_FITQ_DEC_Q16W8", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 1 uses 16-row-slice 8-warp q16w8 decode for unsplit plain8/t6 at 17..64 rows, 0 uses stock decode)" },
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .scope = .cuda, .kind = .u32, .forms = "whole rows (default 128; largest row count sent to rowdot_warp instead of rowdot_tiles, 0 uses stock rowdot_tiles for every 32+ row call)" },
+     .{ .name = "TF_INKLING2_GD16_TILE", .scope = .cuda, .kind = .u32, .only = &.{ 0, 8, 16 }, .forms = "0, 8 or 16 (default 8; parallel grid.y gate_down_tc16 row tile size, 0 uses stock sequential 16-row loop)" },
++    .{ .name = "TF_INKLING2_TARGET_PHOTON", .scope = .cuda, .kind = .path, .forms = "path to a .tpkv Target-PHOTON KV-pooler sidecar (unset or blank: stock full global KV)" },
++    .{ .name = "TF_INKLING2_TARGET_PHOTON_PROFILE", .scope = .cuda, .kind = .word, .trim = " \t\r\n", .ignore_case = true, .words = &.{ "lossless", "balanced", "file" }, .forms = "lossless, balanced or file, in any case (default file: uses the .tpkv header mask; unified c8 sidecar defaults to lossless)" },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
+ };
+ 
+@@ -44,6 +46,11 @@ pub const valid = [_]Case{
+     .{ .name = "TF_INKLING2_GD16_TILE", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_GD16_TILE", .raw = "8", .n = 8 },
+     .{ .name = "TF_INKLING2_GD16_TILE", .raw = "16", .n = 16 },
++    .{ .name = "TF_INKLING2_TARGET_PHOTON", .raw = "target_photon.tpkv", .n = 0 },
++    .{ .name = "TF_INKLING2_TARGET_PHOTON_PROFILE", .raw = "lossless", .n = 0 },
++    .{ .name = "TF_INKLING2_TARGET_PHOTON_PROFILE", .raw = "LOSSLESS", .n = 0 },
++    .{ .name = "TF_INKLING2_TARGET_PHOTON_PROFILE", .raw = " balanced\t", .n = 1 },
++    .{ .name = "TF_INKLING2_TARGET_PHOTON_PROFILE", .raw = "file", .n = 2 },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .raw = "1", .n = 1 },
+ };
+@@ -70,6 +77,10 @@ test "environment_fitq: all switches accept valid values and refuse invalid text
+             try t.expectEqual(@as(?u64, 128), try env.parse(r.name, "128"));
+             for ([_]?[]const u8{ null, "", " ", "\t" }) |raw| try t.expectEqual(@as(?u64, null), try env.parse(r.name, raw));
+             for ([_][]const u8{ "-1", "abc" }) |bad| try t.expectError(error.InvalidEnvironment, env.parse(r.name, bad));
++        } else if (r.kind == .word) {
++            for (r.words, 0..) |w, idx| try t.expectEqual(@as(?u64, idx), try env.parse(r.name, w));
++            for ([_]?[]const u8{ null, "", " ", "\t" }) |raw| try t.expectEqual(@as(?u64, null), try env.parse(r.name, raw));
++            for ([_][]const u8{ "fast", "all", "2", "-1" }) |bad| try t.expectError(error.InvalidEnvironment, env.parse(r.name, bad));
+         }
+     }
+ }

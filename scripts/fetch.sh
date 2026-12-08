@@ -5,7 +5,7 @@
 # Download the Inkling-2-Mini FITQ 4.70 bpw checkpoint into MODEL_DIR, or with
 # `drafter` the shared DFlash2 6.00 bpw drafter into DRAFTER_DIR.
 # Pure curl, resumable (-C -); SHA-256 is verified by scripts/prepare.sh.
-# Usage: scripts/fetch.sh [DIR]  |  scripts/fetch.sh drafter [DIR]   (HF_TOKEN sent when set)
+# Usage: scripts/fetch.sh [DIR]  |  scripts/fetch.sh drafter [DIR]  |  scripts/fetch.sh photon [DIR]   (HF_TOKEN sent when set)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 source ./scripts/config.sh
@@ -15,6 +15,11 @@ if [[ "${1:-}" == drafter ]]; then
   REPO="$DRAFTER_REPO"
   REV="$DRAFTER_REV"
   FILES=(config.json LICENSE NOTICE README.md "$DRAFTER_FILE")
+elif [[ "${1:-}" == photon ]]; then
+  DIR="${2:-$TARGET_PHOTON_DIR}"
+  REPO="$TARGET_PHOTON_REPO"
+  REV="$TARGET_PHOTON_REV"
+  FILES=("$TARGET_PHOTON_FILE")
 else
   DIR="${1:-$MODEL_DIR}"
   REPO="$MODEL_REPO"
