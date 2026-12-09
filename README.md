@@ -148,7 +148,7 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `KV_DTYPE` | `int8` | Global KV cache precision (`int8` or `bf16`) |
 | `DRAFTS` | `1` | `1` enables DFlash2 (`--drafter`), `0` passes `--no-drafts` |
 | `THINKING` / `REASONING_EFFORT` | `1` / *(unset)* | Thinking mode toggle and effort override |
-| `VISION` / `VISION_URLS` | `0` / `0` | Enable vision tower (`--vision`, `--vision-urls`) |
+| `VISION` / `VISION_URLS` | `1` / `0` | Enable vision tower (`--vision`, `--vision-urls`; pass `VISION=0` for text-only) |
 | `PROMPT_CACHE_GIB` | *(auto)* | Cap GPU prompt cache size in GiB |
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `1` | VRAM reserve in GiB |
 | `TENSORFOLD_API_KEY` | *(unset)* | Optional bearer token for the API (passed into container by name only) |
