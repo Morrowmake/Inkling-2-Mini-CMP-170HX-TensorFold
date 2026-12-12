@@ -1,0 +1,909 @@
+diff --git a/zig/src/families/inkling2/cuda_native.zig b/zig/src/families/inkling2/cuda_native.zig
+index 656a1471d..946dd7a19 100644
+--- a/zig/src/families/inkling2/cuda_native.zig
++++ b/zig/src/families/inkling2/cuda_native.zig
+@@ -1,4 +1,4 @@
+-//! Inkling 2 Mini's complete one-rank, text-only CUDA engine and checkpoint/snapshot admission.
++//! Inkling 2 Mini's complete one-rank CUDA engine (text + vision) and checkpoint/snapshot admission.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const lanes = @import("lanes");
+@@ -12,6 +12,8 @@ const dspark = @import("dspark.zig");
+ const cuda_dspark = @import("cuda_dspark.zig");
+ const dflash2_ops = @import("dflash2_ops.zig");
+ const cuda_dflash2 = @import("cuda_dflash2.zig");
++const vision = @import("vision.zig");
++const cuda_vision = @import("cuda_vision.zig");
+ 
+ pub const model_type = "inkling2_loop";
+ pub const formats: []const []const u8 = &.{ "modelopt-mixed", "tfq3", "fitq" };
+@@ -19,10 +21,11 @@ pub const default_context: i64 = 1_048_576;
+ pub const max_segments: u32 = 1;
+ pub const prompt_rows: u32 = engine.prompt_rows;
+ pub const window_rows: u32 = engine.window_rows;
++pub const default_image_tokens: u32 = vision.default_tokens;
+ pub const explains_open = true;
+ pub const takes_drafter = true;
+ 
+-pub const VisionOptions = struct { image_tokens: u32, max_images: u32 };
++pub const VisionOptions = cuda_vision.Options;
+ pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
+ pub const Options = struct {
+     context: usize,
+@@ -51,6 +54,7 @@ pub const Owned = struct {
+     weights: @import("loop_weights.zig").Weights,
+     model: engine.Model,
+     backend: backend.Backend,
++    vision: ?*cuda_vision.Vision = null,
+ };
+ 
+ pub const Loaded = struct {
+@@ -60,6 +64,7 @@ pub const Loaded = struct {
+     prompt_rows: u32 = prompt_rows,
+     stream_bytes: usize,
+     free_streams: u32 = 1,
++    vision: ?*cuda_vision.Vision = null,
+     ctx: *anyopaque,
+     deinit: *const fn (*anyopaque) void,
+     reserve: *const fn (*anyopaque, u32) anyerror!void = reserve,
+@@ -75,6 +80,7 @@ fn release(p: *anyopaque) void {
+     o.stream.synchronize() catch {};
+     o.gpa.free(o.dir);
+     o.backend.deinit();
++    if (o.vision) |v| v.deinit();
+     o.stream.deinit();
+     o.model.deinit();
+     o.kernels.deinit();
+@@ -96,7 +102,7 @@ pub fn fits(p: *anyopaque, prompt: u32, max_tokens: u32) bool {
+ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
+     if (kernels != null) return error.Inkling2CapturedKernels;
+     if (o.segments != 1 or o.tp != 1 or o.rank != 0) return error.Inkling2LoopOneRankOnly;
+-    if (o.vision != null) return error.Inkling2LoopTextOnly;
++    if (o.vision) |vo| try cuda_vision.checkLimits(vo);
+     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+     defer gpa.free(path);
+     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+@@ -106,11 +112,12 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         std.log.err("Inkling 2 Mini config refused: {s}", .{why.text()});
+         return err;
+     };
+-    try loop.validateLoad(&c, 1, false);
++    try loop.validateLoad(&c, 1, o.vision != null);
++    if (o.vision != null) try cuda_vision.checkGeometry(&c);
+     if (o.context == 0 or o.context > c.text.max_context or o.context > std.math.maxInt(u32)) return error.BadLoopCache;
+     var ck = try core.Checkpoint.openModel(gpa, io, dir);
+     defer ck.close();
+-    try ck.skip("model.visual."); // The checkpoint carries Small's tower; text-only Mini never loads or executes it.
++    if (o.vision == null) try ck.skip("model.visual.");
+     var precisions: [config.max_layers]plan_.Precision = @splat(.nvfp4);
+     if (ck.records == null) {
+         var header_arena = std.heap.ArenaAllocator.init(gpa);
+@@ -127,6 +134,10 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     var stream = try cuda.Stream.init(ctx.d, true);
+     errdefer stream.deinit();
+     const kv_i8 = o.kv_int8;
++    const vision_need: usize = if (o.vision) |vo|
++        @intCast(cuda_vision.towerBytes(c.vision, vo.image_tokens) + @as(u64, @max(o.requested_lanes, 1)) * cuda_vision.perStreamBytes(c.text.hidden, vo.image_tokens))
++    else
++        0;
+     if (ck.records != null) {
+         const kv_layout = try loop.CacheLayout.initWithOpts(&c.text, &p, @intCast(o.context), loop.max_prompt_rows, kv_i8);
+         const slot_alloc = engine.slotAllocs(&kv_layout, &w);
+@@ -134,9 +145,14 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         const per_stream = slot_alloc[0] + slot_alloc[1] + slot_alloc[2] + slot_alloc[3] + lane_alloc[0] + lane_alloc[1];
+         const streams_need = @as(usize, @max(o.requested_lanes, 1)) * per_stream;
+         const drafter_need: usize = if (o.drafter != null) 800 * 1024 * 1024 else 0;
+-        const prefill_headroom = streams_need + drafter_need + (3500 * 1024 * 1024);
++        const prefill_headroom = streams_need + drafter_need + vision_need + (3500 * 1024 * 1024);
+         w.fitq = try @import("loop_fitq.zig").loadWithHeadroom(gpa, ctx.d, stream, &k.fitq.?.fitq, &ck, &c, prefill_headroom);
+     }
++    const vis: ?*cuda_vision.Vision = if (o.vision) |vo|
++        try cuda_vision.Vision.open(gpa, io, ctx.d, &ck, dir, &c, vo)
++    else
++        null;
++    errdefer if (vis) |v| v.deinit();
+     const fitq_target = ck.target;
+     if (ck.unused() != 0) return error.UnusedCheckpointTensor;
+     ck.release();
+@@ -150,14 +166,16 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     if (kv_i8) std.log.info("inkling2: global KV INT8 enabled (context={d}, stream={d} MiB)", .{ o.context, backend.streamBytes(&m) / (1024 * 1024) });
+     var be = try backend.Backend.init(gpa, ctx.d, &m, &k, stream);
+     errdefer be.deinit();
++    be.vision = vis;
+     const out = try gpa.create(Owned);
+     errdefer gpa.destroy(out);
+-    out.* = .{ .gpa = gpa, .dir = try gpa.dupe(u8, dir), .fitq_target = fitq_target, .admission = .{ .context = @intCast(o.context) }, .kernels = k, .stream = stream, .weights = w, .model = m, .backend = be };
++    out.* = .{ .gpa = gpa, .dir = try gpa.dupe(u8, dir), .fitq_target = fitq_target, .admission = .{ .context = @intCast(o.context) }, .kernels = k, .stream = stream, .weights = w, .model = m, .backend = be, .vision = vis };
+     // The value copies above own pointers to their old stack homes; retarget the live model/backend now.
+     out.model.w = &out.weights;
+     out.backend.m = &out.model;
+     out.backend.k = &out.kernels;
+-    return .{ .backend = out.backend.backend(), .facts = out.backend.facts(), .rows = window_rows, .prompt_rows = chosen_rows, .stream_bytes = backend.streamBytes(&out.model), .ctx = out, .deinit = release, .target = out };
++    const per_stream_media: usize = if (vis) |v| cuda_vision.perStreamBytes(c.text.hidden, v.limits.image_tokens) else 0;
++    return .{ .backend = out.backend.backend(), .facts = out.backend.facts(), .rows = window_rows, .prompt_rows = chosen_rows, .stream_bytes = backend.streamBytes(&out.model) + per_stream_media, .vision = out.vision, .ctx = out, .deinit = release, .target = out };
+ }
+ 
+ pub const OpenedDrafter = struct {
+@@ -235,9 +253,10 @@ pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
+ }
+ 
+ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
++    if (cuda_vision.Vision.explain(err)) |text| return text;
+     return switch (err) {
+         error.Inkling2LoopOneRankOnly => "Inkling 2 Mini runs at one CUDA rank with one segment; TP and multi-segment modes are refused",
+-        error.Inkling2LoopTextOnly => "Inkling 2 Mini is text-only on CUDA: images and --vision are refused",
++        error.Inkling2LoopTextOnly => "Inkling 2 Mini on CUDA needs --vision to serve images",
+         error.UnsupportedInkling2Taps => "the DSpark checkpoint needs Mini's four visit taps in checkpoint order",
+         error.Inkling2CapturedKernels => "Inkling 2 Mini runs the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",
+         error.Inkling2TooManyStreams => "Inkling 2 Mini on CUDA holds at most 16 streams: lower --parallel",
+@@ -250,8 +269,10 @@ test "Mini native registration and refusal wording are explicit" {
+     _ = @import("loop_fitq.zig");
+     try std.testing.expectEqualStrings("inkling2_loop", model_type);
+     try std.testing.expect(max_segments == 1 and prompt_rows == engine.prompt_rows and window_rows == 16);
++    try std.testing.expectEqual(vision.default_tokens, default_image_tokens);
++    try std.testing.expect(@hasField(Loaded, "vision"));
+     try std.testing.expectEqual(16, engine.max_slots); // the stream cap explain() names
+-    for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {
++    for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams, error.BadImageLimits, error.VisionWithoutTower, error.ImagePlaceholders }) |err| {
+         try std.testing.expect(explain(null, err) != null);
+     }
+ }
+diff --git a/zig/src/families/inkling2/cuda_vision.zig b/zig/src/families/inkling2/cuda_vision.zig
+new file mode 100644
+index 000000000..b95d5359d
+--- /dev/null
++++ b/zig/src/families/inkling2/cuda_vision.zig
+@@ -0,0 +1,218 @@
++//! Inkling 2 Mini CUDA vision adapter: image decoding/resizing, FITQ/BF16 tower loading, and per-stream encoded rows.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const lanes = @import("lanes");
++const config = @import("config.zig");
++const vision = @import("vision.zig");
++const image = @import("image.zig");
++const vision_image = @import("metal/vision_image.zig");
++
++pub const Options = struct { image_tokens: u32, max_images: u32 };
++pub const max_image_tokens: u32 = 4096;
++pub const max_images_cap: u32 = 64;
++
++pub const StreamMedia = struct {
++    gpa: std.mem.Allocator,
++    buf: ?cuda.DeviceBuffer = null,
++    spans: []vision.Span = &.{},
++
++    pub fn deinit(m: *StreamMedia, s: cuda.Stream) void {
++        if (m.buf) |*b| {
++            s.synchronize() catch {};
++            b.free();
++            m.buf = null;
++        }
++        if (m.spans.len > 0) {
++            m.gpa.free(m.spans);
++            m.spans = &.{};
++        }
++    }
++
++    pub fn hasOverlap(m: *const StreamMedia, lo: usize, hi: usize) bool {
++        for (m.spans) |sp| {
++            if (core.image_rows.cut(sp, lo, hi) != null) return true;
++        }
++        return false;
++    }
++};
++
++pub fn checkLimits(o: Options) !void {
++    if (o.image_tokens == 0 or o.image_tokens > max_image_tokens) return error.BadImageLimits;
++    if (o.max_images == 0 or o.max_images > max_images_cap) return error.BadImageLimits;
++}
++
++pub fn checkGeometry(c: *const config.Config) !void {
++    const v = c.vision;
++    if (v.hidden != vision.width or v.layers != vision.depth or v.heads != vision.heads or
++        v.patch != image.patch or v.merge != image.merge or v.grid != image.grid or
++        v.mlp_ratio != 4 or v.text_hidden != c.text.hidden or c.image_token >= c.text.vocab)
++    {
++        return error.UnsupportedVisionGeometry;
++    }
++}
++
++pub fn towerBytes(v: config.Vision, image_tokens: u32) u64 {
++    return vision.weightBytes(v) + vision.scratchBytes(v, image_tokens);
++}
++
++pub fn perStreamBytes(hidden: u32, image_tokens: u32) usize {
++    return @as(usize, image_tokens) * @as(usize, hidden) * 2;
++}
++
++fn hasSidecar(io: std.Io, dir: []const u8) bool {
++    var buf: [std.fs.max_path_bytes]u8 = undefined;
++    const path = std.fmt.bufPrint(&buf, "{s}/" ++ vision.sidecar, .{dir}) catch return false;
++    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
++    return true;
++}
++
++pub const Vision = struct {
++    /// Inkling 2's chat template writes `<|content_image|><|unused_200054|><|end_message|>` itself.
++    pub const template_wraps = true;
++    pub const part_type = "image";
++
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    d: *const cuda.Driver,
++    tower: *vision.Tower,
++    hidden: u32,
++    marks: struct { image: u32 },
++    mark_ids: [1]u32,
++    limits: Options,
++
++    pub fn open(
++        gpa: std.mem.Allocator,
++        io: std.Io,
++        d: *const cuda.Driver,
++        ck: *core.Checkpoint,
++        dir: []const u8,
++        c: *const config.Config,
++        vo: Options,
++    ) !*Vision {
++        try checkLimits(vo);
++        try checkGeometry(c);
++        const tower = if (ck.has("model.visual.backbone.embeddings.patch_embedding.weight"))
++            try vision.Tower.loadFromCheckpoint(gpa, d, ck, c.vision, vo.image_tokens)
++        else if (hasSidecar(io, dir))
++            try vision.Tower.load(gpa, io, d, dir, c.vision, vo.image_tokens)
++        else
++            return error.VisionWithoutTower;
++        errdefer tower.deinit();
++        const self = try gpa.create(Vision);
++        self.* = .{
++            .gpa = gpa,
++            .io = io,
++            .d = d,
++            .tower = tower,
++            .hidden = c.text.hidden,
++            .marks = .{ .image = c.image_token },
++            .mark_ids = .{c.image_token},
++            .limits = vo,
++        };
++        std.log.info("inkling2: image tower loaded ({d:.2} GiB with scratch for {d} image tokens a request)", .{
++            @as(f64, @floatFromInt(tower.bytes)) / (1 << 30),
++            vo.image_tokens,
++        });
++        return self;
++    }
++
++    pub fn deinit(v: *Vision) void {
++        v.tower.deinit();
++        v.gpa.destroy(v);
++    }
++
++    pub fn prepare(v: *Vision, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) !vision_image.Prepared {
++        if (max_tokens == 0 or max_tokens > v.limits.image_tokens) return error.BadImageLimits;
++        return vision_image.prepare(v.io, a, bytes, max_tokens);
++    }
++
++    /// Validates all request images against `prompt`, then encodes every image overlapping `[from, prompt.len)`.
++    pub fn encodeStream(
++        v: *Vision,
++        s: cuda.Stream,
++        prompt: []const u32,
++        images: []const lanes.stream.Image,
++        from: usize,
++    ) !StreamMedia {
++        if (images.len == 0) return .{ .gpa = v.gpa };
++        if (images.len > v.limits.max_images) return error.BadImageCount;
++        var total_tokens: usize = 0;
++        var encode_rows: usize = 0;
++        var encode_count: usize = 0;
++        for (images) |im| {
++            if (im.at > prompt.len or im.tokens > prompt.len - im.at) return error.ImagePlaceholders;
++            if (im.tokens == 0 or im.tokens != @as(u64, im.gh) * im.gw) return error.ImageGrid;
++            if (im.pixels.len != @as(usize, im.tokens) * vision_image.token_width) return error.ImageGrid;
++            if (im.tokens > v.tower.max_tokens) return error.ImageTooLarge;
++            for (prompt[im.at .. im.at + im.tokens]) |tok| {
++                if (tok != v.marks.image) return error.ImagePlaceholders;
++            }
++            total_tokens += im.tokens;
++            if (total_tokens > v.limits.image_tokens) return error.ImageTooLarge;
++            if (@as(usize, im.at) + im.tokens > from) {
++                encode_rows += im.tokens;
++                encode_count += 1;
++            }
++        }
++        if (encode_count == 0) return .{ .gpa = v.gpa };
++        var buf = try cuda.DeviceBuffer.alloc(v.d, encode_rows * v.hidden * 2);
++        errdefer buf.free();
++        const spans = try v.gpa.alloc(vision.Span, encode_count);
++        errdefer v.gpa.free(spans);
++        var out_i: usize = 0;
++        var row_off: u32 = 0;
++        for (images) |im| {
++            if (@as(usize, im.at) + im.tokens <= from) continue;
++            const dst = buf.ptr + @as(u64, row_off) * v.hidden * 2;
++            try v.tower.encodeMergeOrder(s, im.pixels, im.gh, im.gw, dst);
++            spans[out_i] = .{ .at = im.at, .n = im.tokens, .row = row_off };
++            row_off += im.tokens;
++            out_i += 1;
++        }
++        return .{ .gpa = v.gpa, .buf = buf, .spans = spans };
++    }
++
++    pub fn explain(err: anyerror) ?[]const u8 {
++        return switch (err) {
++            error.BadImageLimits, error.BadImageCount => "image count or row budget exceeds the configured limits",
++            error.ImageGrid, error.ImagePlaceholders => "image rows do not match the prompt placeholders",
++            error.ImageTooLarge => "image exceeds the configured --vision-image-tokens budget",
++            error.VisionWithoutTower => "this Inkling 2 Mini checkpoint carries no image tower (model.visual.*)",
++            error.UnsupportedVisionGeometry => "unsupported Inkling 2 vision tower geometry in config.json",
++            else => vision_image.problem(err),
++        };
++    }
++};
++
++test "Inkling CUDA vision: limits, geometry, VRAM accounting, and planted controls fail closed" {
++    const a = std.testing.allocator;
++    var why: config.Why = .{};
++    var c = try config.parse(a, @import("config_test.zig").mini, &why);
++    try checkLimits(.{ .image_tokens = vision.default_tokens, .max_images = 4 });
++    try checkLimits(.{ .image_tokens = max_image_tokens, .max_images = max_images_cap });
++    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = 0, .max_images = 4 }));
++    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = max_image_tokens + 1, .max_images = 4 }));
++    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = 1024, .max_images = 0 }));
++    try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .image_tokens = 1024, .max_images = max_images_cap + 1 }));
++
++    try checkGeometry(&c);
++    // Planted control: mismatched text_hidden must refuse.
++    c.vision.text_hidden = 4608;
++    try std.testing.expectError(error.UnsupportedVisionGeometry, checkGeometry(&c));
++    c.vision.text_hidden = c.text.hidden;
++    // Planted control: out-of-range image_token must refuse.
++    c.image_token = c.text.vocab;
++    try std.testing.expectError(error.UnsupportedVisionGeometry, checkGeometry(&c));
++    c.image_token = config.default_image_token;
++
++    const tb_1024 = towerBytes(c.vision, vision.default_tokens);
++    const tb_4096 = towerBytes(c.vision, 4096);
++    // 23-layer BF16 weights (~607 MiB) + 1024-token scratch (~202 MiB) < 860 MiB (~0.80 GiB).
++    try std.testing.expect(tb_1024 > (780 << 20) and tb_1024 < (860 << 20));
++    try std.testing.expect(tb_4096 > tb_1024);
++    try std.testing.expectEqual(@as(usize, 1024 * 2304 * 2), perStreamBytes(c.text.hidden, 1024));
++    for ([_]anyerror{ error.BadImageLimits, error.BadImageCount, error.ImageGrid, error.ImagePlaceholders, error.ImageTooLarge, error.VisionWithoutTower, error.UnsupportedVisionGeometry }) |err| {
++        try std.testing.expect(Vision.explain(err) != null);
++    }
++}
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index 1b3d70592..ed0387b09 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -19,6 +19,7 @@ pub const model_type = "inkling2";
+ test {
+     _ = image;
+     _ = vision;
++    _ = @import("cuda_vision.zig");
+     _ = kernels;
+     _ = ops;
+     _ = proj_group;
+diff --git a/zig/src/families/inkling2/loop.zig b/zig/src/families/inkling2/loop.zig
+index 743157727..15f6c1c35 100644
+--- a/zig/src/families/inkling2/loop.zig
++++ b/zig/src/families/inkling2/loop.zig
+@@ -66,7 +66,7 @@ pub fn selectPromptRowsForBudgetOpts(
+ 
+ pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
+     if (rank != 1) return error.Inkling2LoopOneRankOnly;
+-    if (images) return error.Inkling2LoopTextOnly;
++    if (images and c.vision.text_hidden != c.text.hidden) return error.UnsupportedVisionGeometry;
+     const lp = c.text.loop orelse return error.Inkling2LoopRequired;
+     if (lp.gate_rank != 64) return error.UnsupportedLoopGateRank;
+ }
+@@ -218,14 +218,16 @@ test "Mini has 48 independent KV and convolution slots and a whole-state snapsho
+     try std.testing.expectEqual(@as(u64, 79_872), layout.at(0).conv_bytes);
+ }
+ 
+-test "Mini loop load is one-rank text-only with rank-64 gated controllers" {
++test "Mini loop load is one-rank with rank-64 gated controllers and checked vision width" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+     var why: config.Why = .{};
+-    const c = try config.parse(arena.allocator(), @import("config_test.zig").mini, &why);
++    var c = try config.parse(arena.allocator(), @import("config_test.zig").mini, &why);
+     try validateLoad(&c, 1, false);
++    try validateLoad(&c, 1, true);
+     try std.testing.expectError(error.Inkling2LoopOneRankOnly, validateLoad(&c, 2, false));
+-    try std.testing.expectError(error.Inkling2LoopTextOnly, validateLoad(&c, 1, true));
++    c.vision.text_hidden = 4608;
++    try std.testing.expectError(error.UnsupportedVisionGeometry, validateLoad(&c, 1, true));
+ }
+ 
+ test "pass two resets and only completed passes with a successor capture message banks" {
+diff --git a/zig/src/families/inkling2/loop_backend.zig b/zig/src/families/inkling2/loop_backend.zig
+index b404242a1..f40f90a7a 100644
+--- a/zig/src/families/inkling2/loop_backend.zig
++++ b/zig/src/families/inkling2/loop_backend.zig
+@@ -5,6 +5,7 @@ const lanes = @import("lanes");
+ const engine = @import("loop_engine.zig");
+ const ops = @import("ops.zig");
+ const dspark = @import("dspark.zig");
++const cuda_vision = @import("cuda_vision.zig");
+ 
+ const Model = engine.Model;
+ const Kernels = engine.Kernels;
+@@ -19,6 +20,7 @@ const Lane = struct {
+     tap_rows: usize = 0,
+     tap_row0: usize = 0,
+     rows: std.ArrayList(u32) = .empty,
++    media: ?cuda_vision.StreamMedia = null,
+     last: u64,
+     rule: u64,
+     sampled: bool = false,
+@@ -42,6 +44,7 @@ pub const Backend = struct {
+     m: *Model,
+     k: *const Kernels,
+     s: cuda.Stream,
++    vision: ?*cuda_vision.Vision = null,
+     lanes_: [engine.max_slots]?Lane = @splat(null),
+     streams: [engine.max_slots]?*lanes.Stream = @splat(null), // the stream each model slot holds
+     tokens: cuda.DeviceBuffer,
+@@ -86,7 +89,10 @@ pub const Backend = struct {
+     }
+ 
+     pub fn deinit(b: *Backend) void {
+-        for (&b.lanes_) |*x| if (x.*) |*l| l.rows.deinit(b.gpa);
++        for (&b.lanes_) |*x| if (x.*) |*l| {
++            if (l.media) |*med| med.deinit(b.s);
++            l.rows.deinit(b.gpa);
++        };
+         for (b.slot[0..b.held]) |*pair| for (pair) |*x| x.free();
+         b.meta.free();
+         b.logits16.free();
+@@ -134,7 +140,7 @@ pub const Backend = struct {
+     }
+ 
+     pub fn backend(b: *Backend) be.Backend {
+-        return .{ .ptr = b, .vtable = &vtable };
++        return .{ .ptr = b, .vtable = &vtable, .warm_images = (b.vision == null) };
+     }
+ 
+     pub fn facts(_: *const Backend) lanes.Model {
+@@ -196,12 +202,18 @@ pub const Backend = struct {
+         const prompt = s.prompt();
+         if (prompt.len == 0) return error.EmptyPrompt;
+         if (prompt.len > b.m.context or s.max_new > b.m.context - prompt.len) return error.PastContext;
++        if (s.images.len > 0 and b.vision == null) return error.Inkling2LoopTextOnly;
+         if (b.slotOf(s) == null) {
+             const i = b.freeSlot() orelse return error.NoFreeSlot;
+             b.lanes_[i] = .{ .last = b.slot[i][0].ptr, .rule = b.slot[i][1].ptr };
+             b.streams[i] = s;
+         }
++        errdefer release(b, s);
+         const l = try b.laneOf(s);
++        if (l.media) |*med| {
++            med.deinit(b.s);
++            l.media = null;
++        }
+         l.sampled = false;
+         if (cuda.sample.ruleFor(s.sampling)) |r| {
+             try b.upload(l.rule, std.mem.asBytes(&r));
+@@ -210,6 +222,9 @@ pub const Backend = struct {
+         l.len = 0;
+         try b.m.reset(b.s);
+         const at = b.resumeSaved(s);
++        if (s.images.len > 0) {
++            l.media = try b.vision.?.encodeStream(b.s, prompt, s.images, at);
++        }
+         l.len = at;
+         l.fill = at;
+         s.fill_at.store(@intCast(at), .monotonic);
+@@ -226,7 +241,12 @@ pub const Backend = struct {
+             if (mark > at and mark < end) end = mark;
+         }
+         const done = end == prompt.len;
+-        try b.m.forward(b.k, b.s, prompt[at..end], at, end - at - 1, @intFromBool(done), false);
++        const splice: ?engine.ImageSplice = if (l.media) |*med| blk: {
++            const buf = med.buf orelse break :blk null;
++            if (!med.hasOverlap(at, end)) break :blk null;
++            break :blk .{ .rows = buf.ptr, .spans = med.spans, .lo = at, .hi = end };
++        } else null;
++        try b.m.forwardWithImages(b.k, b.s, prompt[at..end], at, end - at - 1, @intFromBool(done), false, splice);
+         l.base = at;
+         l.tap_rows = end - at;
+         l.tap_row0 = 0;
+@@ -509,7 +529,10 @@ pub const Backend = struct {
+     fn release(ptr: *anyopaque, s: *lanes.Stream) void {
+         const b = self(ptr);
+         const i = b.slotOf(s) orelse return;
+-        if (b.lanes_[i]) |*l| l.rows.deinit(b.gpa);
++        if (b.lanes_[i]) |*l| {
++            if (l.media) |*med| med.deinit(b.s);
++            l.rows.deinit(b.gpa);
++        }
+         b.lanes_[i] = null;
+         b.streams[i] = null;
+     }
+diff --git a/zig/src/families/inkling2/loop_engine.zig b/zig/src/families/inkling2/loop_engine.zig
+index 63394a62b..db86e8b2f 100644
+--- a/zig/src/families/inkling2/loop_engine.zig
++++ b/zig/src/families/inkling2/loop_engine.zig
+@@ -16,9 +16,18 @@ const loop_fitq = @import("loop_fitq.zig");
+ const fitq_fuse = @import("loop_fitq_fuse.zig");
+ const loop_snapshot = @import("loop_snapshot.zig");
+ const loop_slots = @import("loop_slots.zig");
++const vision = @import("vision.zig");
+ 
+ pub const GraphKind = enum(u64) { decode = 1, window = 2, batch = 3, round = 4 };
+ 
++/// Encoded image rows spliced over placeholder token embeddings after `embed_norm` in a prefill chunk.
++pub const ImageSplice = struct {
++    rows: u64,
++    spans: []const vision.Span,
++    lo: usize,
++    hi: usize,
++};
++
+ /// One stream's segment inside a multi-stream batched forward call.
+ pub const BatchSeg = struct { slot: usize, tokens: []const u32, p0: usize };
+ 
+@@ -480,6 +489,11 @@ pub const Model = struct {
+ 
+     /// One prompt chunk or one decode window of the current slot. `record` keeps every convolution input for rollback.
+     pub fn forward(m: *Model, k: *const Kernels, s: cuda.Stream, tokens: []const u32, p0: usize, head0: usize, heads: usize, record: bool) !void {
++        return m.forwardWithImages(k, s, tokens, p0, head0, heads, record, null);
++    }
++
++    /// Like `forward`, optionally splicing pre-encoded BF16 image rows onto placeholder token embeddings.
++    pub fn forwardWithImages(m: *Model, k: *const Kernels, s: cuda.Stream, tokens: []const u32, p0: usize, head0: usize, heads: usize, record: bool, images: ?ImageSplice) !void {
+         const c = m.w.c.text;
+         const rows = tokens.len;
+         if (rows == 0 or rows > m.prompt_rows or p0 + rows > m.context or (!record and heads > window_rows) or head0 + heads > rows) return error.BadLoopRows;
+@@ -495,18 +509,19 @@ pub const Model = struct {
+         const hoisted_tiles: u32 = if (hoist_tiles) @intCast(attention.tileCount(rows, c.local.q / c.local.kv)) else 0;
+         m.recorded[m.slot] = record;
+         m.recorded_round[m.slot] = false;
++        const has_images = if (images) |im| im.spans.len > 0 else false;
+         const Step = struct {
+             m: *Model, k: *const Kernels, s: cuda.Stream, tokens: []const u32, p0: usize, head0: usize, heads: usize,
+-            record: bool, hoist_tiles: bool, hoisted_tiles: u32, global_stride: u32, loop_opt: bool,
++            record: bool, hoist_tiles: bool, hoisted_tiles: u32, global_stride: u32, loop_opt: bool, images: ?ImageSplice,
+             pub fn prepare(st: @This()) !void { _ = try loop_slots.prepareInputs(st.m, st.s, st.tokens, st.p0, st.hoist_tiles); }
+-            pub fn body(st: @This()) !void { try st.m.forwardBody(st.k, st.s, st.tokens.len, 1, st.tokens.len, st.p0 + st.tokens.len - 1, st.head0, st.heads, st.record, st.hoisted_tiles, st.global_stride, st.loop_opt); }
++            pub fn body(st: @This()) !void { try st.m.forwardBody(st.k, st.s, st.tokens.len, 1, st.tokens.len, st.p0 + st.tokens.len - 1, st.head0, st.heads, st.record, st.hoisted_tiles, st.global_stride, st.loop_opt, st.images); }
+         };
+-        const step: Step = .{ .m = m, .k = k, .s = s, .tokens = tokens, .p0 = p0, .head0 = head0, .heads = heads, .record = record, .hoist_tiles = hoist_tiles, .hoisted_tiles = hoisted_tiles, .global_stride = global_stride, .loop_opt = loop_opt };
++        const step: Step = .{ .m = m, .k = k, .s = s, .tokens = tokens, .p0 = p0, .head0 = head0, .heads = heads, .record = record, .hoist_tiles = hoist_tiles, .hoisted_tiles = hoisted_tiles, .global_stride = global_stride, .loop_opt = loop_opt, .images = images };
+         const p3_opt = loop_opt and p3OptOn();
+         const p5_opt = p3_opt and p4OptOn() and p5OptOn();
+         const max_pos = p0 + rows - 1;
+         const decode_global = (rows == 1 or (p5_opt and rows <= window_rows)) and (if (m.reserve_stride != 0) !m.reserve_decode_splitk else if (longctx_opt) max_pos < attention.global_sub else global_stride == 1);
+-        if (decodeGraphOn() and hoist_tiles and rows <= window_rows) {
++        if (!has_images and decodeGraphOn() and hoist_tiles and rows <= window_rows) {
+             try m.graphs.begin(m.gpa, if (rows == 1) .decode else .window);
+             for ([_]u64{ rows, head0, heads, @intFromBool(record), m.slot, global_stride, @intFromBool(p3_opt), @intFromBool(m.s.taps != 0), @intFromBool(longctx_opt), @intFromBool(decode_global), @intFromBool(p5_opt), @intFromBool(m.kv_int8) }) |w| try m.graphs.word(w);
+             if (try m.graphs.run(s, step)) return;
+@@ -553,7 +568,7 @@ pub const Model = struct {
+             m: *Model, k: *const Kernels, s: cuda.Stream, batch: []const BatchSeg, rows: usize, max_seg_rows: usize,
+             max_pos: usize, n_tiles: u32, global_stride: u32, loop_opt: bool,
+             pub fn prepare(st: @This()) !void { _ = try loop_slots.prepareBatchInputs(st.m, st.s, st.batch); }
+-            pub fn body(st: @This()) !void { try st.m.forwardBody(st.k, st.s, st.rows, st.batch.len, st.max_seg_rows, st.max_pos, 0, st.rows, false, st.n_tiles, st.global_stride, st.loop_opt); }
++            pub fn body(st: @This()) !void { try st.m.forwardBody(st.k, st.s, st.rows, st.batch.len, st.max_seg_rows, st.max_pos, 0, st.rows, false, st.n_tiles, st.global_stride, st.loop_opt, null); }
+         };
+         const step: Step = .{ .m = m, .k = k, .s = s, .batch = batch, .rows = rows, .max_seg_rows = max_seg_rows, .max_pos = max_pos, .n_tiles = @intCast(n_tiles), .global_stride = global_stride, .loop_opt = loop_opt };
+         const p3_opt = loop_opt and p3OptOn();
+@@ -568,8 +583,8 @@ pub const Model = struct {
+         try step.body();
+     }
+ 
+-    fn forwardBody(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, streams: usize, max_seg_rows: usize, max_pos: usize, head0: usize, heads: usize, record: bool, hoisted_tiles: u32, global_stride: u32, loop_opt: bool) !void {
+-        return @import("loop_forward.zig").body(m, k, s, rows, streams, max_seg_rows, max_pos, head0, heads, record, hoisted_tiles, global_stride, loop_opt);
++    fn forwardBody(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, streams: usize, max_seg_rows: usize, max_pos: usize, head0: usize, heads: usize, record: bool, hoisted_tiles: u32, global_stride: u32, loop_opt: bool, images: ?ImageSplice) !void {
++        return @import("loop_forward.zig").body(m, k, s, rows, streams, max_seg_rows, max_pos, head0, heads, record, hoisted_tiles, global_stride, loop_opt, images);
+     }
+ 
+     pub const Saved = loop_snapshot.Saved;
+diff --git a/zig/src/families/inkling2/loop_forward.zig b/zig/src/families/inkling2/loop_forward.zig
+index 044bced15..8374e75aa 100644
+--- a/zig/src/families/inkling2/loop_forward.zig
++++ b/zig/src/families/inkling2/loop_forward.zig
+@@ -11,13 +11,14 @@ const dspark = @import("dspark.zig");
+ const loop_fitq = @import("loop_fitq.zig");
+ const fitq_fuse = @import("loop_fitq_fuse.zig");
+ const engine = @import("loop_engine.zig");
++const vision = @import("vision.zig");
+ 
+ const Model = engine.Model;
+ const Kernels = engine.Kernels;
+ const window_rows = engine.window_rows;
+ const p3OptOn = engine.p3OptOn;
+ 
+-pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, streams: usize, max_seg_rows: usize, max_pos: usize, head0: usize, heads: usize, record: bool, hoisted_tiles: u32, global_stride: u32, loop_opt: bool) !void {
++pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, streams: usize, max_seg_rows: usize, max_pos: usize, head0: usize, heads: usize, record: bool, hoisted_tiles: u32, global_stride: u32, loop_opt: bool, images: ?engine.ImageSplice) !void {
+     const c = m.w.c.text;
+     const h: usize = c.hidden;
+     const multi = streams > 1;
+@@ -29,6 +30,9 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+     if (m.w.fitq) |*fw| {
+         try loop_fitq.forwardEmbed(&k.fitq.?.fitq, &k.glue, s, fw.embed, m.s.ids, m.w.embed_norm, m.s.normalized, m.s.partial_a, rows, h, c.eps);
+     } else try ops.embed(&k.glue, s, m.s.ids, rows, m.w.embed, m.w.embed_norm, m.s.partial_a, h, c.eps);
++    if (images) |im| {
++        if (im.spans.len > 0) try vision.splice(m.d, s, c.hidden, im.rows, im.spans, im.lo, im.hi, m.s.partial_a);
++    }
+     var partial = m.s.partial_a;
+     var next = m.s.partial_b;
+     var n_blocks: usize = 0;
+diff --git a/zig/src/families/inkling2/vision.zig b/zig/src/families/inkling2/vision.zig
+index fb728a0ce..4f9971a4e 100644
+--- a/zig/src/families/inkling2/vision.zig
++++ b/zig/src/families/inkling2/vision.zig
+@@ -66,12 +66,88 @@ const Layer = struct { ln1_w: u64, ln1_b: u64, qkv_w: u64, qkv_b: u64, out_w: u6
+ /// What one image row of scratch costs: patch inputs, x/xn/att/y, qkv, mid, the f32 bias sums, tables.
+ const row_bytes: u64 = image.patch_width * 2 + 4 * width * 2 + 3 * width * 2 + mlp_inter * 2 + mlp_inter * 4 + 4 * 4 + 4 * 4 + 2 * image.pairs * 4;
+ 
++/// Exact BF16 device weight bytes for Inkling 2's 23-layer vision tower and 2x2 projector.
++pub fn weightBytes(v: config.Vision) u64 {
++    const h: u64 = v.hidden;
++    const ff: u64 = h * v.mlp_ratio;
++    const m: u64 = @as(u64, v.merge) * v.merge * h;
++    const emb: u64 = h * image.patch_width + @as(u64, v.grid) * v.grid * h + 4 * h;
++    const per_layer: u64 = 4 * h * h + 2 * ff * h + 11 * h + ff;
++    const proj: u64 = @as(u64, v.proj_hidden) * m + @as(u64, v.text_hidden) * v.proj_hidden;
++    return (emb + @as(u64, v.layers) * per_layer + proj) * 2;
++}
++
+ /// Scratch for pictures of up to `tokens` decoder tokens, plus cuBLASLt's workspace.
+ pub fn scratchBytes(v: config.Vision, tokens: u32) u64 {
+     const rows: u64 = @as(u64, tokens) * image.merge * image.merge + 1;
+     return rows * row_bytes + @as(u64, tokens) * v.proj_hidden * 2 + (32 << 20);
+ }
+ 
++fn dequantInt8RowToBf16(gpa: std.mem.Allocator, scales: []const u8, u8_bytes: []const u8, n: usize, k: usize) ![]u16 {
++    if (scales.len != n * 2 or u8_bytes.len != n * k) return error.UnexpectedTensor;
++    const out = try gpa.alloc(u16, n * k);
++    errdefer gpa.free(out);
++    for (0..n) |row| {
++        const s = core.fitq.codes.f16ToF32(std.mem.readInt(u16, scales[2 * row ..][0..2], .little));
++        if (!std.math.isFinite(s)) return error.UnexpectedTensor;
++        const src = u8_bytes[row * k ..][0..k];
++        const dst = out[row * k ..][0..k];
++        for (dst, src) |*o, x| o.* = core.bf16_round.bits(s * (@as(f32, @floatFromInt(x)) - 128.0));
++    }
++    return out;
++}
++
++const TensorBytes = struct {
++    bytes: []const u8,
++    owned: ?[]u16 = null,
++
++    fn deinit(tb: TensorBytes, gpa: std.mem.Allocator) void {
++        if (tb.owned) |buf| gpa.free(buf);
++    }
++};
++
++fn readTensorBytes(gpa: std.mem.Allocator, ck: *core.Checkpoint, name: []const u8, dims: []const usize) !TensorBytes {
++    if (ck.records != null) {
++        const rec = try ck.record(name);
++        if (rec.rank != dims.len or !std.mem.eql(usize, rec.shape[0..rec.rank], dims)) {
++            std.log.err("inkling2 fitq vision: {s} shape mismatch, expected {any}", .{ name, dims });
++            return error.UnexpectedTensor;
++        }
++        var numel: usize = 1;
++        for (dims) |d| numel = std.math.mul(usize, numel, d) catch return error.UnexpectedTensor;
++        switch (rec.kind) {
++            .exact => {
++                if (rec.dtype != .bf16 or rec.parts.data.len != numel * 2) {
++                    std.log.err("inkling2 fitq vision: {s} expected exact BF16 {any}", .{ name, dims });
++                    return error.UnexpectedTensor;
++                }
++                return .{ .bytes = rec.parts.data };
++            },
++            .int8row, .plain8 => {
++                if (dims.len != 2) {
++                    std.log.err("inkling2 fitq vision: {s} expected 2D shape for {t}", .{ name, rec.kind });
++                    return error.UnexpectedTensor;
++                }
++                if (rec.kind == .plain8 and (rec.rot_in > 1 or rec.rot_out > 1 or rec.sign_in != null)) {
++                    std.log.err("inkling2 fitq vision: {s} rotated plain8 vision tensor is unsupported", .{name});
++                    return error.UnexpectedTensor;
++                }
++                const scales = if (rec.kind == .int8row) rec.parts.scale else rec.parts.s_row;
++                const decoded = dequantInt8RowToBf16(gpa, scales, rec.parts.u8, dims[0], dims[1]) catch |err| {
++                    std.log.err("inkling2 fitq vision: {s} invalid {t} payload ({s})", .{ name, rec.kind, @errorName(err) });
++                    return err;
++                };
++                return .{ .bytes = std.mem.sliceAsBytes(decoded), .owned = decoded };
++            },
++            else => {
++                std.log.err("inkling2 fitq vision: {s} unsupported kind {t}", .{ name, rec.kind });
++                return error.UnexpectedTensor;
++            },
++        }
++    }
++    return .{ .bytes = (try ck.expect(name, .bf16, dims)).bytes };
++}
++
+ /// The tower's weights and scratch on one GPU.
+ pub const Tower = struct {
+     gpa: std.mem.Allocator,
+@@ -126,12 +202,24 @@ pub const Tower = struct {
+     }
+ 
+     fn get(t: *Tower, ck: *core.Checkpoint, name: []const u8, dims: []const usize) !u64 {
+-        return t.up((try ck.expect(name, .bf16, dims)).bytes);
++        const tb = try readTensorBytes(t.gpa, ck, name, dims);
++        defer tb.deinit(t.gpa);
++        return t.up(tb.bytes);
+     }
+ 
+     /// The tower from the checkpoint at `dir` (its model.visual.* tensors, bf16 as released), scratch for `max_tokens`.
+     pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, v: config.Vision, max_tokens: u32) !*Tower {
+         if (max_tokens == 0) return error.ImageTokens;
++        var ck = try openTower(gpa, io, dir);
++        defer core.checkpoint.cache.close(&ck);
++        return loadFromCheckpoint(gpa, d, &ck, v, max_tokens);
++    }
++
++    /// Loads `model.visual.*` from an already-opened checkpoint (exact BF16 safetensors or FITQ exact/int8row).
++    pub fn loadFromCheckpoint(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, v: config.Vision, max_tokens: u32) !*Tower {
++        if (max_tokens == 0) return error.ImageTokens;
++        if (v.hidden != width or v.layers != depth or v.heads != heads or v.patch != image.patch or v.merge != image.merge or v.grid != image.grid or v.mlp_ratio != 4)
++            return error.UnsupportedVisionGeometry;
+         const t = try gpa.create(Tower);
+         errdefer gpa.destroy(t);
+         var k = try Kernels.load(d);
+@@ -146,16 +234,14 @@ pub const Tower = struct {
+             t.bufs.deinit(gpa);
+             t.g.deinit();
+         }
+-        var ck = try openTower(gpa, io, dir);
+-        defer core.checkpoint.cache.close(&ck);
+-        t.patch_w = try t.get(&ck, pre ++ "embeddings.patch_embedding.weight", &.{ width, image.patch_width });
+-        t.table = try t.get(&ck, pre ++ "embeddings.position_embedding", &.{ image.grid * image.grid, width });
+-        t.cls = try t.get(&ck, pre ++ "embeddings.class_embedding", &.{width});
+-        t.cls_pos = try t.get(&ck, pre ++ "embeddings.cls_position_embedding", &.{width});
+-        t.pre_w = try t.get(&ck, pre ++ "ln_pre.weight", &.{width});
+-        t.pre_b = try t.get(&ck, pre ++ "ln_pre.bias", &.{width});
+-        t.proj_in = try t.get(&ck, "model.visual.proj_in.weight", &.{ t.proj_inter, merged });
+-        t.proj_out = try t.get(&ck, "model.visual.proj_out.weight", &.{ t.hidden, t.proj_inter });
++        t.patch_w = try t.get(ck, pre ++ "embeddings.patch_embedding.weight", &.{ width, image.patch_width });
++        t.table = try t.get(ck, pre ++ "embeddings.position_embedding", &.{ image.grid * image.grid, width });
++        t.cls = try t.get(ck, pre ++ "embeddings.class_embedding", &.{width});
++        t.cls_pos = try t.get(ck, pre ++ "embeddings.cls_position_embedding", &.{width});
++        t.pre_w = try t.get(ck, pre ++ "ln_pre.weight", &.{width});
++        t.pre_b = try t.get(ck, pre ++ "ln_pre.bias", &.{width});
++        t.proj_in = try t.get(ck, "model.visual.proj_in.weight", &.{ t.proj_inter, merged });
++        t.proj_out = try t.get(ck, "model.visual.proj_out.weight", &.{ t.hidden, t.proj_inter });
+         const w = try gpa.alloc(u8, 3 * width * width * 2);
+         defer gpa.free(w);
+         for (&t.layers, 0..) |*l, i| {
+@@ -165,28 +251,30 @@ pub const Tower = struct {
+                     return std.fmt.bufPrint(buf, pre ++ "layers.{d}." ++ rel, .{li});
+                 }
+             }.f;
+-            l.ln1_w = try t.get(&ck, try at(&nb, i, "ln_1.weight"), &.{width});
+-            l.ln1_b = try t.get(&ck, try at(&nb, i, "ln_1.bias"), &.{width});
+-            l.ln2_w = try t.get(&ck, try at(&nb, i, "ln_2.weight"), &.{width});
+-            l.ln2_b = try t.get(&ck, try at(&nb, i, "ln_2.bias"), &.{width});
+-            l.ls1 = try t.get(&ck, try at(&nb, i, "ls_1.gamma"), &.{width});
+-            l.ls2 = try t.get(&ck, try at(&nb, i, "ls_2.gamma"), &.{width});
++            l.ln1_w = try t.get(ck, try at(&nb, i, "ln_1.weight"), &.{width});
++            l.ln1_b = try t.get(ck, try at(&nb, i, "ln_1.bias"), &.{width});
++            l.ln2_w = try t.get(ck, try at(&nb, i, "ln_2.weight"), &.{width});
++            l.ln2_b = try t.get(ck, try at(&nb, i, "ln_2.bias"), &.{width});
++            l.ls1 = try t.get(ck, try at(&nb, i, "ls_1.gamma"), &.{width});
++            l.ls2 = try t.get(ck, try at(&nb, i, "ls_2.gamma"), &.{width});
+             // q | k | v stacked by rows, their biases likewise: one Linear, heads as the attention reads them
+             var b: [3 * width * 2]u8 = undefined;
+             inline for (.{ "q", "k", "v" }, 0..) |which, j| {
+-                const wt = try ck.expect(try at(&nb, i, "self_attn." ++ which ++ "_proj.weight"), .bf16, &.{ width, width });
++                const wt = try readTensorBytes(gpa, ck, try at(&nb, i, "self_attn." ++ which ++ "_proj.weight"), &.{ width, width });
++                defer wt.deinit(gpa);
+                 @memcpy(w[j * width * width * 2 ..][0 .. width * width * 2], wt.bytes);
+-                const bt = try ck.expect(try at(&nb, i, "self_attn." ++ which ++ "_proj.bias"), .bf16, &.{width});
++                const bt = try readTensorBytes(gpa, ck, try at(&nb, i, "self_attn." ++ which ++ "_proj.bias"), &.{width});
++                defer bt.deinit(gpa);
+                 @memcpy(b[j * width * 2 ..][0 .. width * 2], bt.bytes);
+             }
+             l.qkv_w = try t.up(w);
+             l.qkv_b = try t.up(&b);
+-            l.out_w = try t.get(&ck, try at(&nb, i, "self_attn.out_proj.weight"), &.{ width, width });
+-            l.out_b = try t.get(&ck, try at(&nb, i, "self_attn.out_proj.bias"), &.{width});
+-            l.fc1_w = try t.get(&ck, try at(&nb, i, "mlp.c_fc.weight"), &.{ mlp_inter, width });
+-            l.fc1_b = try t.get(&ck, try at(&nb, i, "mlp.c_fc.bias"), &.{mlp_inter});
+-            l.fc2_w = try t.get(&ck, try at(&nb, i, "mlp.c_proj.weight"), &.{ width, mlp_inter });
+-            l.fc2_b = try t.get(&ck, try at(&nb, i, "mlp.c_proj.bias"), &.{width});
++            l.out_w = try t.get(ck, try at(&nb, i, "self_attn.out_proj.weight"), &.{ width, width });
++            l.out_b = try t.get(ck, try at(&nb, i, "self_attn.out_proj.bias"), &.{width});
++            l.fc1_w = try t.get(ck, try at(&nb, i, "mlp.c_fc.weight"), &.{ mlp_inter, width });
++            l.fc1_b = try t.get(ck, try at(&nb, i, "mlp.c_fc.bias"), &.{mlp_inter});
++            l.fc2_w = try t.get(ck, try at(&nb, i, "mlp.c_proj.weight"), &.{ width, mlp_inter });
++            l.fc2_b = try t.get(ck, try at(&nb, i, "mlp.c_proj.bias"), &.{width});
+         }
+         const P: usize = @as(usize, max_tokens) * image.merge * image.merge;
+         const R = P + 1;
+@@ -228,11 +316,8 @@ pub const Tower = struct {
+         try t.d.check(t.d.api.cuMemcpyHtoD_v2(dst, bytes.ptr, bytes.len), "cuMemcpyHtoD");
+     }
+ 
+-    /// The host tables of one picture (patch rows, position taps, rotary; rotary off only for a planted control).
+-    fn stage(t: *Tower, s: cuda.Stream, p: image.Prepared, rope: bool) !void {
++    fn uploadTables(t: *Tower, s: cuda.Stream, p: image.Prepared, rows: []const u16, rope: bool) !void {
+         const P = image.patchCount(p);
+-        const rows = try t.gpa.alloc(u16, P * image.patch_width);
+-        defer t.gpa.free(rows);
+         const taps = try t.gpa.alloc(u32, P * 4);
+         defer t.gpa.free(taps);
+         const wts = try t.gpa.alloc(f32, P * 4);
+@@ -241,7 +326,6 @@ pub const Tower = struct {
+         defer t.gpa.free(cs);
+         const sn = try t.gpa.alloc(f32, (P + 1) * image.pairs);
+         defer t.gpa.free(sn);
+-        image.patchRows(p, rows);
+         image.positionTaps(p, taps, wts);
+         image.rotary(p, cs, sn, rope);
+         try s.synchronize(); // the previous picture's kernels may still read the tables
+@@ -252,6 +336,15 @@ pub const Tower = struct {
+         try t.upload(t.sn, std.mem.sliceAsBytes(sn));
+     }
+ 
++    /// The host tables of one picture (patch rows, position taps, rotary; rotary off only for a planted control).
++    fn stage(t: *Tower, s: cuda.Stream, p: image.Prepared, rope: bool) !void {
++        const P = image.patchCount(p);
++        const rows = try t.gpa.alloc(u16, P * image.patch_width);
++        defer t.gpa.free(rows);
++        image.patchRows(p, rows);
++        try t.uploadTables(s, p, rows, rope);
++    }
++
+     /// One picture to its tokens' rows at `out` (bf16 [tokens][hidden]): what replaces its placeholders' embeddings.
+     pub fn encode(t: *Tower, s: cuda.Stream, p: image.Prepared, out: u64) !void {
+         return t.encodeWith(s, p, out, true);
+@@ -261,7 +354,24 @@ pub const Tower = struct {
+         try admit(p, t.max_tokens);
+         const T: usize = p.tokens();
+         try t.stage(s, p, rope);
+-        const P = image.patchCount(p);
++        try t.runStaged(s, T, out);
++    }
++
++    /// Encodes one picture whose `pixels` are already in merge-block order (`[tokens][4][20][20][3]` fp32).
++    pub fn encodeMergeOrder(t: *Tower, s: cuda.Stream, pixels: []const f32, gh: u32, gw: u32, out: u64) !void {
++        const T: usize = @as(usize, gh) * gw;
++        const P: usize = T * image.merge * image.merge;
++        if (T == 0 or pixels.len != P * image.patch_width) return error.ImageGrid;
++        if (T > t.max_tokens) return error.ImageTooLarge;
++        const rows = try t.gpa.alloc(u16, P * image.patch_width);
++        defer t.gpa.free(rows);
++        for (rows, pixels) |*o, v| o.* = core.bf16_round.bits(v);
++        try t.uploadTables(s, .{ .pixels = &.{}, .rows = gh, .cols = gw }, rows, true);
++        try t.runStaged(s, T, out);
++    }
++
++    fn runStaged(t: *Tower, s: cuda.Stream, T: usize, out: u64) !void {
++        const P: usize = T * image.merge * image.merge;
+         const R = P + 1;
+         try t.g.run(s, t.px, t.patch_w, t.y, P, width, image.patch_width, .bf16);
+         var a: cuda.Args = .{};
+@@ -415,3 +525,24 @@ test "a tower with scratch for no image tokens is refused before any device work
+     const got = Tower.load(std.testing.allocator, std.testing.io, undefined, "", testVision(4608), 0);
+     try std.testing.expectError(error.ImageTokens, got);
+ }
++
++test "FITQ int8row vision dequant matches exact BF16 and refuses non-finite scales or bad sizes" {
++    const a = std.testing.allocator;
++    const scales = [_]u8{
++        0x00, 0x34, // f16 0.25
++        0x00, 0x30, // f16 0.125
++    };
++    const q = [_]u8{ 128, 132, 120, 144, 112, 128 };
++    const got = try dequantInt8RowToBf16(a, &scales, &q, 2, 3);
++    defer a.free(got);
++    const want = [_]f32{ 0.0, 1.0, -2.0, 2.0, -2.0, 0.0 };
++    for (want, got) |w, g| try std.testing.expectEqual(core.bf16_round.bits(w), g);
++    // Planted control 1: +inf f16 scale fails closed.
++    const bad_scale = [_]u8{ 0x00, 0x7c, 0x00, 0x30 };
++    try std.testing.expectError(error.UnexpectedTensor, dequantInt8RowToBf16(a, &bad_scale, &q, 2, 3));
++    // Planted control 2: mismatched payload length fails closed.
++    try std.testing.expectError(error.UnexpectedTensor, dequantInt8RowToBf16(a, &scales, q[0..5], 2, 3));
++    // Weight byte accounting for Mini (~607 MiB BF16).
++    const mini_w = weightBytes(testVision(2304));
++    try std.testing.expect(mini_w > (600 << 20) and mini_w < (620 << 20));
++}

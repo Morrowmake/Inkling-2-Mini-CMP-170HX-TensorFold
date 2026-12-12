@@ -1,0 +1,522 @@
+diff --git a/zig/kernels/cuda/fitq_moe.cu b/zig/kernels/cuda/fitq_moe.cu
+index 754562e..2b5556f 100644
+--- a/zig/kernels/cuda/fitq_moe.cu
++++ b/zig/kernels/cuda/fitq_moe.cu
+@@ -1132,6 +1132,209 @@ extern "C" __global__ void __launch_bounds__(256) tf_fitq_moe_selfplan_t16_fast(
+     }
+ }
+ 
++namespace {
++__device__ __forceinline__ void rtp_st_cg_f32(float* p, float v) {
++    asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(p), "f"(v) : "memory");
++}
++__device__ __forceinline__ float rtp_ld_cg_f32(const float* p) {
++    float r;
++    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(p) : "memory");
++    return r;
++}
++}  // namespace
++
++// Fused 288t register-W router (E=128, K=8, C=2304, slots=9, pad=128, 2<=rows<=16, grid=64) + last-arriver top-k + TOK=16 self-plan.
++// Uses explicit IEEE __fadd_rn/__fmul_rn/__fdiv_rn to stay bit-exact with inkling2_ops (--fmad=false --prec-div=true).
++extern "C" __global__ void __launch_bounds__(288) tf_fitq_moe_router_topk_selfplan_t16(
++    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, const float* __restrict__ bias,
++    float* __restrict__ scores, int* __restrict__ pick, float* __restrict__ wts,
++    unsigned* __restrict__ done, int rows, int C, float scale,
++    MoePlan p, MoeSide gu, MoeSide dn, MoeMix mx_gu, MoeMix mx_dn,
++    int single_gu, int single_dn, uint8_t* codes_gu, uint8_t* codes_dn, int* live_out) {
++    using namespace tf_fitq;
++    __shared__ float sh[2][16][9];
++    __shared__ int is_last;
++    __shared__ int s_cnt[128];
++    __shared__ int s_run[128];
++    __shared__ int s_picks[144];
++    __shared__ int s_wsum[4];
++
++    const int tid = int(threadIdx.x), lane = tid & 31, w = tid >> 5, base = tid * 8;
++    const int e0 = int(blockIdx.x) * 2;
++    const uint4 w0u = __ldg(reinterpret_cast<const uint4*>(W + size_t(e0) * C + base));
++    const uint4 w1u = __ldg(reinterpret_cast<const uint4*>(W + size_t(e0 + 1) * C + base));
++    const uint32_t w0a[4] = {w0u.x, w0u.y, w0u.z, w0u.w};
++    const uint32_t w1a[4] = {w1u.x, w1u.y, w1u.z, w1u.w};
++    float wf0[8], wf1[8];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        wf0[2 * i] = bf2f_bits(uint16_t(w0a[i] & 0xffffu));
++        wf0[2 * i + 1] = bf2f_bits(uint16_t(w0a[i] >> 16));
++        wf1[2 * i] = bf2f_bits(uint16_t(w1a[i] & 0xffffu));
++        wf1[2 * i + 1] = bf2f_bits(uint16_t(w1a[i] >> 16));
++    }
++    for (int r = 0; r < rows; ++r) {
++        const uint4 xu = __ldg(reinterpret_cast<const uint4*>(x + size_t(r) * C + base));
++        const uint32_t xa[4] = {xu.x, xu.y, xu.z, xu.w};
++        float s0 = 0.0f, s1 = 0.0f;
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float x0 = bf2f_bits(uint16_t(xa[i] & 0xffffu));
++            const float x1 = bf2f_bits(uint16_t(xa[i] >> 16));
++            s0 = __fadd_rn(s0, __fmul_rn(x0, wf0[2 * i]));
++            s0 = __fadd_rn(s0, __fmul_rn(x1, wf0[2 * i + 1]));
++            s1 = __fadd_rn(s1, __fmul_rn(x0, wf1[2 * i]));
++            s1 = __fadd_rn(s1, __fmul_rn(x1, wf1[2 * i + 1]));
++        }
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            s0 = __fadd_rn(s0, __shfl_xor_sync(0xffffffffu, s0, o));
++            s1 = __fadd_rn(s1, __shfl_xor_sync(0xffffffffu, s1, o));
++        }
++        if (lane == 0) {
++            sh[0][r][w] = s0;
++            sh[1][r][w] = s1;
++        }
++    }
++    __syncthreads();
++    if (w < 2) {
++        for (int r = 0; r < rows; ++r) {
++            float v = lane < 9 ? sh[w][r][lane] : 0.0f;
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
++            if (lane == 0) rtp_st_cg_f32(scores + size_t(r) * 128 + e0 + w, __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-v))));
++        }
++    }
++    __syncthreads();
++    if (tid == 0) {
++        const unsigned old = w7_atom_acqrel_u32(done, 1u);
++        is_last = (old == 63u) ? 1 : 0;
++        if (old == 63u) w6_st_rel_u32(done, 0u);
++    }
++    __syncthreads();
++    if (!is_last) return;
++
++    if (tid < 128) s_cnt[tid] = 0;
++    __syncthreads();
++    for (int r = w; r < rows; r += 9) {
++        float sc[4], sel[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int ex = lane + (i << 5);
++            sc[i] = rtp_ld_cg_f32(scores + size_t(r) * 128 + ex);
++            sel[i] = __fadd_rn(sc[i], __ldg(bias + ex));
++        }
++        int my_id = 0;
++        float my_sc = 0.0f;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            float v = sel[0];
++            int id = lane;
++            if (sel[1] > v) { v = sel[1]; id = lane + 32; }
++            if (sel[2] > v) { v = sel[2]; id = lane + 64; }
++            if (sel[3] > v) { v = sel[3]; id = lane + 96; }
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                const float ov = __shfl_xor_sync(0xffffffffu, v, o);
++                const int oi = __shfl_xor_sync(0xffffffffu, id, o);
++                if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
++            }
++            const int got = __shfl_sync(0xffffffffu, id, 0);
++            const int gl = got & 31, gi = got >> 5;
++            const float gs = __shfl_sync(
++                0xffffffffu, gi == 0 ? sc[0] : (gi == 1 ? sc[1] : (gi == 2 ? sc[2] : sc[3])), gl);
++            if (lane == k) { my_id = got; my_sc = gs; }
++            if (gl == lane) {
++                if (gi == 0) sel[0] = -INFINITY;
++                else if (gi == 1) sel[1] = -INFINITY;
++                else if (gi == 2) sel[2] = -INFINITY;
++                else sel[3] = -INFINITY;
++            }
++        }
++        float sum = 0.0f;
++#pragma unroll
++        for (int k = 0; k < 8; ++k) sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, my_sc, k));
++        if (lane < 8) {
++            const int idx = r * 9 + lane;
++            pick[idx] = my_id;
++            wts[idx] = __fmul_rn(__fdiv_rn(my_sc, __fadd_rn(sum, 1e-20f)), scale);
++            s_picks[idx] = my_id;
++            atomicAdd(&s_cnt[my_id], 1);
++        } else if (lane == 8) {
++            const int idx = r * 9 + 8;
++            pick[idx] = 128;
++            wts[idx] = 0.0f;
++            s_picks[idx] = 128;
++        }
++    }
++    __syncthreads();
++
++    // 128-expert packed exclusive prefix scan across warps 0..3 (all 288 threads hit both barriers).
++    const int c = (tid < 128) ? s_cnt[tid] : 0;
++    const int nch = (c > 0) ? ((c + 15) >> 4) : 0;
++    const int pk_v = (nch << 16) | c;
++    int px = pk_v;
++    if (w < 4) {
++#pragma unroll
++        for (int d = 1; d < 32; d <<= 1) {
++            const int y = __shfl_up_sync(0xffffffffu, px, d);
++            if (lane >= d) px += y;
++        }
++        if (lane == 31) s_wsum[w] = px;
++    }
++    __syncthreads();
++    if (w == 0) {
++        int sv = (lane < 4) ? s_wsum[lane] : 0;
++#pragma unroll
++        for (int d = 1; d < 4; d <<= 1) {
++            const int y = __shfl_up_sync(0xffffffffu, sv, d);
++            if (lane >= d) sv += y;
++        }
++        if (lane < 4) s_wsum[lane] = sv;
++    }
++    __syncthreads();
++    const int wb = (w > 0 && w < 4) ? s_wsum[w - 1] : 0;
++    const int pk_excl = (w < 4) ? (wb + px - pk_v) : 0;
++    const int first = pk_excl & 0xFFFF;
++    const int seg0 = pk_excl >> 16;
++    const int tot_seg = s_wsum[3] >> 16;
++    if (tid < 128) s_run[tid] = first;
++    __syncthreads();
++
++    const int P = rows * 9;
++    if (tid < P) {
++        const int e = s_picks[tid];
++        if (e >= 0 && e < 128) {
++            const int pos = atomicAdd(&s_run[e], 1);
++            const_cast<int*>(p.members)[pos] = tid;
++            p.tok[pos] = tid / 9;
++            p.sidx[pos] = e;
++        }
++    }
++    if (c > 0) {
++        const int per_gu = gu.n128 >> 7, per_dn = dn.n128 >> 7;
++        const uint8_t cd_gu = single_gu >= 0 ? uint8_t(single_gu) : mx_gu.code[mx_gu.of[tid]];
++        const uint8_t cd_dn = single_dn >= 0 ? uint8_t(single_dn) : mx_dn.code[mx_dn.of[tid]];
++        for (int ch = 0; ch < nch; ++ch) {
++            const int si = seg0 + ch;
++            if (si < p.nitems) {
++                const int cf = first + 16 * ch;
++                const int cc = min(16, c - 16 * ch);
++                moe_seg(gu.segs[si], gu, gu.w + tid, cc, p.tok + cf, 0, cf, si * per_gu);
++                moe_seg(dn.segs[si], dn, dn.w + tid, cc, nullptr, cf, cf, si * per_dn);
++                codes_gu[si] = cd_gu;
++                codes_dn[si] = cd_dn;
++            }
++        }
++    }
++    if (tid == 0) {
++        const int live = min(tot_seg, p.nitems);
++        live_out[0] = live;
++        live_out[1] = live;
++    }
++}
++
++
+ // Register-only 1-row/CTA (64t) SiLU*mul + FWHT-256 + int8 quant for width=512, rot_in=256:
+ // vectorized uint4 streaming loads (g, u) + uint2 streaming store (dst), exact mlp_act4 parity, 0 spills.
+ extern "C" __global__ void __launch_bounds__(64, 8) tf_fitq_moe_act_r256_fast(
+diff --git a/zig/src/cuda/fitq_moe.zig b/zig/src/cuda/fitq_moe.zig
+index 4297fa2..7bad069 100644
+--- a/zig/src/cuda/fitq_moe.zig
++++ b/zig/src/cuda/fitq_moe.zig
+@@ -186,7 +186,7 @@ pub const ActRot = struct {
+ };
+ 
+ /// One routed-expert layer invocation.
+-pub const Call = struct { x: u64, ldx: u32, rows: u32, topk: u32, picks: u64, plan: grouped.Plan, y: u64, ldy: u32, tile: u32 = 0, act: ?Act = null, act_rot: ?ActRot = null, verify: ?bool = null, xin_ready: bool = false, softcap: ?[2]f32 = null };
++pub const Call = struct { x: u64, ldx: u32, rows: u32, topk: u32, picks: u64, plan: grouped.Plan, y: u64, ldy: u32, tile: u32 = 0, act: ?Act = null, act_rot: ?ActRot = null, verify: ?bool = null, xin_ready: bool = false, plan_ready: bool = false, softcap: ?[2]f32 = null };
+ 
+ pub fn verifyCall(l: Layer, rows: u32, nseg: u32) bool {
+     return verifyFits(l, rows, nseg) and rows <= l.verify_upto and rules.verifyCode(l.gu.code, rows, l.dims, l.width) and rules.verifyCode(l.dn.code, rows, l.dims, l.width);
+@@ -212,6 +212,7 @@ pub const Experts = struct {
+     pre_tables_t16_fn: Function,
+     selfplan_t16_fn: Function,
+     selfplan_t16_fast_fn: Function,
++    router_topk_selfplan_t16_fn: Function,
+     act_r256_fast_fn: Function,
+     pre4_t16_rf_fn: Function,
+     pre4_t16_out_fn: Function,
+@@ -278,6 +279,7 @@ pub const Experts = struct {
+             .pre_tables_t16_fn = try mod.function("tf_fitq_moe_pre_tables_t16"),
+             .selfplan_t16_fn = try mod.function("tf_fitq_moe_selfplan_t16"),
+             .selfplan_t16_fast_fn = try mod.function("tf_fitq_moe_selfplan_t16_fast"),
++            .router_topk_selfplan_t16_fn = try mod.function("tf_fitq_moe_router_topk_selfplan_t16"),
+             .act_r256_fast_fn = try mod.function("tf_fitq_moe_act_r256_fast"),
+             .pre4_t16_rf_fn = try mod.function("tf_fitq_moe_pre4_t16_rf"),
+             .pre4_t16_out_fn = try mod.function("tf_fitq_moe_pre4_t16_out"),
+@@ -607,6 +609,14 @@ pub const Experts = struct {
+         try k.produce(s, c.x, c.ldx, l.dims, l.gu.rot_in, l.gu.signs, 0, 0, inRows(l, w), c.rows, 0);
+     }
+ 
++    pub fn canFuseRouterTok16(k: *const Kernels, l: Layer, w: *const Work, rows: u32, topk: u32, y: u64, ldy: u32, members: u64) bool {
++        return @import("fitq_moe_mix.zig").canFuseRouterTok16(k, l, w, rows, topk, y, ldy, members);
++    }
++
++    pub fn launchRouterTopkSelfplanT16(e: *const Experts, s: Stream, l: Layer, w: *const Work, plan: grouped.Plan, x: u64, router_w: u64, bias: u64, scores: u64, picks: u64, wts: u64, done: u64, rows: u32, h: u32, scale: f32) !void {
++        return @import("fitq_moe_mix.zig").launchRouterTopkSelfplanT16(e, s, l, w, plan, x, router_w, bias, scores, picks, wts, done, rows, h, scale);
++    }
++
+     pub fn decodeSize(l: Layer, rows: usize) bool {
+         const wide = l.gu.code.words() >= 48 or l.dn.code.words() >= 48;
+         return !(wide and rows >= 2 and l.dims >= 4096);
+diff --git a/zig/src/cuda/fitq_moe_mix.zig b/zig/src/cuda/fitq_moe_mix.zig
+index d113ee3..11f3483 100644
+--- a/zig/src/cuda/fitq_moe_mix.zig
++++ b/zig/src/cuda/fitq_moe_mix.zig
+@@ -435,6 +435,86 @@ fn verifyMix10(e: *const moe.Experts, s: Stream, down_: bool, p: moe.PlanArgs, s
+ }
+ 
+ 
++/// Exact dispatch mirror proving Experts.run will enter runTok16(..., self_plan=true) with E=128, K=8, slots=9.
++pub fn canFuseRouterTok16(k: *const Kernels, l: moe.Layer, w: *const moe.Work, rows: u32, topk: u32, y: u64, ldy: u32, members: u64) bool {
++    if (rows < 2 or rows > 16 or rows > w.cap or topk != 8 or w.slots != 9) return false;
++    if (l.experts != 128 or l.experts > w.experts or l.width != w.width or l.dims != w.dims) return false;
++    if (y % 16 != 0 or ldy % 4 != 0 or ldy < l.dims or members == 0) return false;
++    const has_p8 = if (l.mix) |m| (rules.sideHasPlain8(m.gu[0..m.ngu]) or rules.sideHasPlain8(m.dn[0..m.ndn])) else (l.gu.code == .plain8 or l.dn.code == .plain8);
++    if (has_p8 or !rules.preOptOn() or !rules.tok16Fits(rows, topk, l.experts)) return false;
++    if (!rules.tok16SelfPlanFits(rows, w.slots, l.experts, has_p8, l.gu.rot_in, l.dn.rot_in)) return false;
++    const t = moe.capTileForSmem(moe.tileFor(l, rows, w.slots), k.smem_optin);
++    if (t != moe.tile and t != moe.quarter_tile and t != moe.prompt_tile and t != moe.item_tile) return false;
++    const nseg: u32 = @intCast(grouped.maxItems(@as(usize, rows) * w.slots, l.experts + 1, t));
++    const nseg_t16: u32 = @intCast(grouped.maxItems(@as(usize, rows) * w.slots, l.experts + 1, moe.tile));
++    if (w.nseg != 0 and (nseg > w.nseg or nseg_t16 > w.nseg)) return false;
++    if (l.mix) |m| {
++        const small = t == moe.tile and moe.mixedCall(l, m, rows, w.slots);
++        if (small) return true;
++        var vcode = true;
++        for (m.gu[0..m.ngu]) |cd| vcode = vcode and rules.verifyCode(cd, rows, l.dims, l.width);
++        for (m.dn[0..m.ndn]) |cd| vcode = vcode and rules.verifyCode(cd, rows, l.dims, l.width);
++        const ver = t == moe.tile and moe.verifyFits(l, rows, nseg) and vcode and rows <= l.verify_upto;
++        return ver or t == moe.quarter_tile;
++    }
++    const small = t == moe.tile and moe.decodeCall(l, rows, w.slots);
++    if (small) return true;
++    const ver = t == moe.tile and moe.verifyFits(l, rows, nseg) and moe.verifyCall(l, rows, nseg);
++    return ver or t == moe.quarter_tile;
++}
++
++fn appendTok16PlanArgs(a: *launch.Args, l: moe.Layer, w: *const moe.Work, plan: grouped.Plan, picks: u64, rows: u32) void {
++    const nseg_t16: u32 = @intCast(grouped.maxItems(@as(usize, rows) * w.slots, l.experts + 1, moe.tile));
++    const xin = moe.inRows(l, w);
++    const xdn: host.Rows = .{ .xq = w.at(.xdn), .ldx = host.rowPitch(l.width), .amax = w.at(.amax_dn), .sum = w.at(.sum_dn) };
++    const p16: moe.PlanArgs = .{
++        .items = plan.items,
++        .counts = plan.counts,
++        .members = plan.members,
++        .nitems = @intCast(nseg_t16),
++        .slots = @intCast(w.slots),
++        .experts = @intCast(l.experts),
++        .tok = w.at(.tok),
++        .sidx = w.at(.sidx),
++        .picks = picks,
++        .npairs = @intCast(@as(usize, rows) * w.slots),
++    };
++    var gu = moe.side(l.gu, xin, w.at(.hgu), 2 * l.width, w, .segs_gu);
++    gu.acc = w.at(.ks_acc);
++    gu.cnt = w.at(.ks_cnt);
++    const dn = moe.side(l.dn, xdn, w.at(.hdn), l.dims, w, .segs_dn);
++    const mx_gu: moe.MixArgs = if (l.mix) |m| mixArgs(m.gu[0..m.ngu], m.gu_of) else std.mem.zeroes(moe.MixArgs);
++    const mx_dn: moe.MixArgs = if (l.mix) |m| mixArgs(m.dn[0..m.ndn], m.dn_of) else std.mem.zeroes(moe.MixArgs);
++    const gu_sc: i32 = if (l.mix) |m| (if (m.ngu == 1) @intFromEnum(m.gu[0]) else -1) else @intFromEnum(l.gu.code);
++    const dn_sc: i32 = if (l.mix) |m| (if (m.ndn == 1) @intFromEnum(m.dn[0]) else -1) else @intFromEnum(l.dn.code);
++    a.add(p16);
++    a.add(gu);
++    a.add(dn);
++    a.add(mx_gu);
++    a.add(mx_dn);
++    a.add(gu_sc);
++    a.add(dn_sc);
++    a.add(preCodes(w, false));
++    a.add(preCodes(w, true));
++    a.add(preLive(w, false));
++}
++
++pub fn launchRouterTopkSelfplanT16(e: *const moe.Experts, s: Stream, l: moe.Layer, w: *const moe.Work, plan: grouped.Plan, x: u64, router_w: u64, bias: u64, scores: u64, picks: u64, wts: u64, done: u64, rows: u32, h: u32, scale: f32) !void {
++    var a: launch.Args = .{};
++    a.add(x);
++    a.add(router_w);
++    a.add(bias);
++    a.add(scores);
++    a.add(picks);
++    a.add(wts);
++    a.add(done);
++    a.add(@as(i32, @intCast(rows)));
++    a.add(@as(i32, @intCast(h)));
++    a.add(scale);
++    appendTok16PlanArgs(&a, l, w, plan, picks, rows);
++    try launch.launch(e.router_topk_selfplan_t16_fn, .{ .grid = .{ .x = 64, .y = 1, .z = 1 }, .block = .{ .x = 288 } }, s, &a);
++}
++
+ /// Unified TOK=16 direct-from-sW MoE path (occ=6 sm_80 / occ=4 sm_86, 0 spills) for uniform and mixed layers at M=2..320 (avg <= 10 tok/exp).
+ pub fn runTok16(e: *const moe.Experts, k: *const Kernels, s: Stream, l: moe.Layer, m_opt: ?moe.Mix, w: *const moe.Work, c: moe.Call, p: moe.PlanArgs, gu: moe.Side, dn: moe.Side, xin: host.Rows, xdn: host.Rows, self_plan: bool) !void {
+     if (c.y % 16 != 0 or c.ldy % 4 != 0 or c.ldy < l.dims or c.plan.members == 0) return error.FitqShape;
+@@ -462,11 +542,13 @@ pub fn runTok16(e: *const moe.Experts, k: *const Kernels, s: Stream, l: moe.Laye
+     atab.add(preCodes(w, false));
+     atab.add(preCodes(w, true));
+     atab.add(preLive(w, false));
+-    if (self_plan) {
+-        const sp_fn = if (l.experts <= 256) e.selfplan_t16_fast_fn else e.selfplan_t16_fn;
+-        try launch.launch(sp_fn, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &atab);
+-    } else {
+-        try launch.launch(e.pre_tables_t16_fn, .{ .grid = .{ .x = 18, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &atab);
++    if (!c.plan_ready) {
++        if (self_plan) {
++            const sp_fn = if (l.experts <= 256) e.selfplan_t16_fast_fn else e.selfplan_t16_fn;
++            try launch.launch(sp_fn, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &atab);
++        } else {
++            try launch.launch(e.pre_tables_t16_fn, .{ .grid = .{ .x = 18, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &atab);
++        }
+     }
+ 
+     if (!c.xin_ready) try k.produce(s, c.x, c.ldx, l.dims, l.gu.rot_in, l.gu.signs, 0, 0, xin, c.rows, 0);
+diff --git a/zig/src/families/inkling2/loop_engine.zig b/zig/src/families/inkling2/loop_engine.zig
+index 88e7531..63394a6 100644
+--- a/zig/src/families/inkling2/loop_engine.zig
++++ b/zig/src/families/inkling2/loop_engine.zig
+@@ -67,6 +67,14 @@ pub fn roundRouterTcOn() bool {
+     return v;
+ }
+ 
++var cached_fuse_router_plan: ?bool = null;
++pub fn fuseRouterPlanOn() bool {
++    if (cached_fuse_router_plan) |v| return v;
++    const v = (@import("sys").environment.read(u32, "TF_INKLING2_FUSE_ROUTER_PLAN", 1) catch 1) != 0;
++    cached_fuse_router_plan = v;
++    return v;
++}
++
+ /// Coarse power-of-two bucket for global chunk stride so decode CUDA graphs do not thrash every 16K tokens.
+ pub fn globalStrideBucket(raw: u32, cap: u32) u32 {
+     const b: u32 = if (raw <= 1) 1 else if (raw <= 2) 2 else if (raw <= 4) 4 else if (raw <= 8) 8 else if (raw <= 16) 16 else if (raw <= 32) 32 else 64;
+diff --git a/zig/src/families/inkling2/loop_fitq.zig b/zig/src/families/inkling2/loop_fitq.zig
+index 7a3022e..5c05a37 100644
+--- a/zig/src/families/inkling2/loop_fitq.zig
++++ b/zig/src/families/inkling2/loop_fitq.zig
+@@ -401,8 +401,17 @@ pub fn moeInRows(layer: fq.moe.Layer, sc: *const Scratch) fq.host.Rows {
+     return fq.moe.inRows(layer, &sc.moe_work);
+ }
+ 
++/// Whether router top-k can fuse with TOK=16 selfplan_t16_fast for this layer and row count.
++pub fn canFuseRouterTok16(fk: *const Kernels, sc: *const Scratch, layer: fq.moe.Layer, rows: usize) bool {
++    return moeOptOn() and fq.moe.Experts.canFuseRouterTok16(&fk.fitq, layer, &sc.moe_work, @intCast(rows), @intCast(sc.topk), sc.moe_y, layer.dims, sc.plan.members);
++}
++
++pub fn routerTopkSelfplanT16(fk: *const Kernels, s: cuda.Stream, sc: *const Scratch, layer: fq.moe.Layer, x: u64, router_w: u64, bias: u64, scores: u64, done: u64, rows: usize, h: usize, scale: f32) !void {
++    return fk.experts.launchRouterTopkSelfplanT16(s, layer, &sc.moe_work, sc.plan, x, router_w, bias, scores, sc.picks_pad, sc.wts_pad, done, @intCast(rows), @intCast(h), scale);
++}
++
+ /// Run routed FITQ 1.0 experts with softcapped SwiGLU and ascending-expert combine (optional fused mlp_conv).
+-pub fn runExperts(fk: *const Kernels, mk: *const modelopt.Kernels, s: cuda.Stream, sc: *const Scratch, layer: fq.moe.Layer, prefill_u8: ?fq.moe.Layer, caps: experts_mod.Caps, x: u64, pick: u64, weights: u64, rows: usize, out: u64, xin_ready: bool, padded: bool, fuse_conv: ?@import("loop_fitq_fuse.zig").CombineConv, p4_opt: bool) !void {
++pub fn runExperts(fk: *const Kernels, mk: *const modelopt.Kernels, s: cuda.Stream, sc: *const Scratch, layer: fq.moe.Layer, prefill_u8: ?fq.moe.Layer, caps: experts_mod.Caps, x: u64, pick: u64, weights: u64, rows: usize, out: u64, xin_ready: bool, padded: bool, plan_ready: bool, fuse_conv: ?@import("loop_fitq_fuse.zig").CombineConv, p4_opt: bool) !void {
+     const topk: usize = sc.topk;
+     const slots: usize = topk + 1;
+     const opt = moeOptOn();
+@@ -438,10 +447,10 @@ pub fn runExperts(fk: *const Kernels, mk: *const modelopt.Kernels, s: cuda.Strea
+         return mk.combineSlotsF32(s, sc.picks_pad, sc.wts_pad, sc.moe_y, out, rows, pf.dims, slots, pf.experts);
+     };
+     const t = fq.moe.capTileForSmem(fq.moe.tileFor(layer, rows, slots), fk.fitq.smem_optin);
+-    if (!(opt and fq.moe.plansItself(layer, rows, slots))) {
++    if (!plan_ready and !(opt and fq.moe.plansItself(layer, rows, slots))) {
+         try fk.router.route(s, sc.picks_pad, rows * slots, layer.experts + 1, t, sc.plan);
+     }
+-    try fk.experts.run(&fk.fitq, s, layer, &sc.moe_work, .{ .x = x, .ldx = layer.dims, .rows = @intCast(rows), .topk = @intCast(topk), .picks = sc.picks_pad, .plan = sc.plan, .y = sc.moe_y, .ldy = layer.dims, .act = .{ .ctx = &act_ctx, .f = runClampedAct }, .act_rot = act_rot, .xin_ready = xin_ready, .softcap = if (opt) .{ caps.gate, caps.up } else null });
++    try fk.experts.run(&fk.fitq, s, layer, &sc.moe_work, .{ .x = x, .ldx = layer.dims, .rows = @intCast(rows), .topk = @intCast(topk), .picks = sc.picks_pad, .plan = sc.plan, .y = sc.moe_y, .ldy = layer.dims, .act = .{ .ctx = &act_ctx, .f = runClampedAct }, .act_rot = act_rot, .xin_ready = xin_ready, .plan_ready = plan_ready, .softcap = if (opt) .{ caps.gate, caps.up } else null });
+     if (fuse_conv) |cc| return fuse.runCombineConvF32(&mk.fitq_fuse, s, sc.picks_pad, sc.wts_pad, sc.moe_y, cc, rows, layer.dims, slots, layer.experts, p5_opt);
+     if (opt) return mk.combineSlotsF32Fast(s, sc.picks_pad, sc.wts_pad, sc.moe_y, out, rows, layer.dims, slots, layer.experts);
+     try mk.combineSlotsF32(s, sc.picks_pad, sc.wts_pad, sc.moe_y, out, rows, layer.dims, slots, layer.experts);
+diff --git a/zig/src/families/inkling2/loop_forward.zig b/zig/src/families/inkling2/loop_forward.zig
+index 588bd1c..044bced 100644
+--- a/zig/src/families/inkling2/loop_forward.zig
++++ b/zig/src/families/inkling2/loop_forward.zig
+@@ -378,18 +378,27 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+             }
+         }
+         const fitq_pad = p3_opt and m.fitq != null and c.experts <= 256;
++        const prefill_u8 = if (m.w.fitq) |*fw| fw.prefillLayer(visit.layer, rows, p5_opt) else null;
++        const fuse_rp = engine.fuseRouterPlanOn() and fitq_pad and m.w.fitq != null and prefill_u8 == null and c.experts == 128 and c.topk == 8 and
++            loop_fitq.canFuseRouterTok16(&k.fitq.?, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, rows);
++        var plan_ready = false;
+         if (p5_opt and rows <= window_rows and c.experts == 128 and c.topk == 8 and h == 2304) {
+-            const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
+-            const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
+-            const sent: i32 = if (fitq_pad) @intCast(c.experts) else -1;
+-            try ops.routerTopkP5(&k.glue, s, m.s.normalized, lw.router, lw.router_bias, m.s.rel_table, pk, wt, m.s.router_done, rows, h, c.route_scale, sent);
++            if (fuse_rp) {
++                try loop_fitq.routerTopkSelfplanT16(&k.fitq.?, s, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, m.s.normalized, lw.router, lw.router_bias, m.s.rel_table, m.s.router_done, rows, h, c.route_scale);
++                plan_ready = true;
++            } else {
++                const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
++                const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
++                const sent: i32 = if (fitq_pad) @intCast(c.experts) else -1;
++                try ops.routerTopkP5(&k.glue, s, m.s.normalized, lw.router, lw.router_bias, m.s.rel_table, pk, wt, m.s.router_done, rows, h, c.route_scale, sent);
++            }
+         } else if (p4_opt and rows <= window_rows and c.experts == 128 and c.topk == 8 and h == 2304) {
+             const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
+             const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
+             const sent: i32 = if (fitq_pad) @intCast(c.experts) else -1;
+             try ops.routerTopkP4(&k.glue, s, m.s.normalized, lw.router, lw.router_bias, m.s.route_scores, pk, wt, m.s.router_done, rows, h, c.route_scale, sent);
+         } else {
+-            if (p5_opt and rows >= 32 and rows < 512 and c.experts <= 256 and h % 64 == 0) {
++            if (p5_opt and rows >= 17 and rows < 512 and c.experts <= 256 and h % 64 == 0) {
+                 try ops.rowdotTcSmall(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, false, 1);
+             } else if (p3_opt) {
+                 try ops.rowdotP3(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, false, 1);
+@@ -406,7 +415,7 @@ pub fn body(m: *const Model, k: *const Kernels, s: cuda.Stream, rows: usize, str
+         const fuse_mc = p3_opt and m.w.fitq != null and ((!record and rows == streams) or (single_stream_win and rows <= 8)) and rows <= window_rows and h % 4 == 0;
+         if (m.w.fitq) |*fw| {
+             const cc: ?fitq_fuse.CombineConv = if (fuse_mc) .{ .state = mc_st, .w = lw.mlp_conv, .resid = m.s.t, .out = next, .segs = csegs, .hist = if (single_stream_win) m.histOf(visit.cache_slot, 3) else 0, .state_stride = cstride, .mode = if (single_stream_win) 1 else 0 } else null;
+-            try loop_fitq.runExperts(&k.fitq.?, &k.moe, s, &m.fitq.?, fw.layers[visit.layer].experts.layer, fw.prefillLayer(visit.layer, rows, p5_opt), .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, fuse_rot, fitq_pad, cc, p4_opt);
++            try loop_fitq.runExperts(&k.fitq.?, &k.moe, s, &m.fitq.?, fw.layers[visit.layer].experts.layer, prefill_u8, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, fuse_rot, fitq_pad, plan_ready, cc, p4_opt);
+         } else if (lw.tfq3_experts) |tl| {
+             const tk = if (k.tfq3) |*t| t else return error.Tfq3NotLoaded;
+             const b = modelopt.layout(m.s.moe_scratch, rows, c.topk, h, c.expert_inter);
+diff --git a/zig/src/families/inkling2/loop_round.zig b/zig/src/families/inkling2/loop_round.zig
+index 6676dba..a39e2ca 100644
+--- a/zig/src/families/inkling2/loop_round.zig
++++ b/zig/src/families/inkling2/loop_round.zig
+@@ -457,11 +457,20 @@ fn forwardBody(
+             try ops.mixOpt(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows), loop_opt);
+         }
+         const fitq_pad = p3_opt and m.fitq != null and c.experts <= 256;
++        const prefill_u8 = if (m.w.fitq) |*fw| fw.prefillLayer(visit.layer, rows, p4_opt and engine.p5OptOn()) else null;
++        const fuse_rp = engine.fuseRouterPlanOn() and fitq_pad and m.w.fitq != null and prefill_u8 == null and c.experts == 128 and c.topk == 8 and
++            loop_fitq.canFuseRouterTok16(&k.fitq.?, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, rows);
++        var plan_ready = false;
+         if (round_router_tc and p5_opt and rows <= window_rows and c.experts == 128 and c.topk == 8 and h == 2304) {
+-            const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
+-            const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
+-            const sent: i32 = if (fitq_pad) @intCast(c.experts) else -1;
+-            try ops.routerTopkP5(&k.glue, s, m.s.normalized, lw.router, lw.router_bias, m.s.rel_table, pk, wt, m.s.router_done, rows, h, c.route_scale, sent);
++            if (fuse_rp) {
++                try loop_fitq.routerTopkSelfplanT16(&k.fitq.?, s, &m.fitq.?, m.w.fitq.?.layers[visit.layer].experts.layer, m.s.normalized, lw.router, lw.router_bias, m.s.rel_table, m.s.router_done, rows, h, c.route_scale);
++                plan_ready = true;
++            } else {
++                const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
++                const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
++                const sent: i32 = if (fitq_pad) @intCast(c.experts) else -1;
++                try ops.routerTopkP5(&k.glue, s, m.s.normalized, lw.router, lw.router_bias, m.s.rel_table, pk, wt, m.s.router_done, rows, h, c.route_scale, sent);
++            }
+         } else if (p4_opt and rows <= window_rows and c.experts == 128 and c.topk == 8 and h == 2304) {
+             const pk = if (fitq_pad) m.fitq.?.picks_pad else m.s.route_pick;
+             const wt = if (fitq_pad) m.fitq.?.wts_pad else m.s.route_weights;
+@@ -479,7 +488,7 @@ fn forwardBody(
+             } else try ops.topkOpt(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk, c.route_scale, loop_opt);
+         }
+         if (m.w.fitq) |*fw| {
+-            try loop_fitq.runExperts(&k.fitq.?, &k.moe, s, &m.fitq.?, fw.layers[visit.layer].experts.layer, fw.prefillLayer(visit.layer, rows, p4_opt and engine.p5OptOn()), .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, fuse_rot, fitq_pad, null, p4_opt);
++            try loop_fitq.runExperts(&k.fitq.?, &k.moe, s, &m.fitq.?, fw.layers[visit.layer].experts.layer, prefill_u8, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, fuse_rot, fitq_pad, plan_ready, null, p4_opt);
+         } else if (lw.tfq3_experts) |tl| {
+             const tk = if (k.tfq3) |*t| t else return error.Tfq3NotLoaded;
+             const b = modelopt.layout(m.s.moe_scratch, rows, c.topk, h, c.expert_inter);
+diff --git a/zig/src/platform/environment_fitq.zig b/zig/src/platform/environment_fitq.zig
+index d623ea2..770d811 100644
+--- a/zig/src/platform/environment_fitq.zig
++++ b/zig/src/platform/environment_fitq.zig
+@@ -20,6 +20,7 @@ pub const rules = [_]env.Rule{
+     .{ .name = "TF_INKLING2_ROUND_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables CUDA step graphs in multi-stream loop_round)" },
+     .{ .name = "TF_FITQ_MULTI_MIXED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 restricts attn_multi fused rot256 to all-plain8 layers)" },
+     .{ .name = "TF_INKLING2_ROUND_ROUTER_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses legacy scalar rowdotOpt router in loop_round)" },
++    .{ .name = "TF_INKLING2_FUSE_ROUTER_PLAN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 disables fused router_topk + selfplan_t16 kernels)" },
+ };
+ 
+ pub const Case = @import("environment_valid_cases.zig").Case;
+-- 
+2.56.1
+
