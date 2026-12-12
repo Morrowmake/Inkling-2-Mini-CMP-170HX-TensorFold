@@ -28,7 +28,7 @@ cd Inkling-2-Mini-CMP-170HX-TensorFold
 ```
 
 On the first run, `./start.sh` automatically runs `./scripts/prepare.sh` to:
-1. Build `tensorfold-fitq:420bd93-sm80` from pinned upstream TensorFold (`420bd93fbec9b019e5c3b3f3b317e9169892e963`) + `patches/0001`–`0013` using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
+1. Build `tensorfold-fitq:420bd93-sm80` from pinned upstream TensorFold (`420bd93fbec9b019e5c3b3f3b317e9169892e963`) + `patches/0001`–`0019` using pinned Zig `0.17.0` and `libtfgrammar.so` (`xgrammar v0.2.8`).
 2. Download the model and DFlash2 drafter into `$HOME/models/hf/` via resumable `curl` (`HF_TOKEN` is sent if set) and verify `FITQ` magic bytes and pinned SHA-256 checksums.
 3. Validate serving flags, launch the container on `GPU 0` (`8 × 256K` context, `int8` KV, `~8.6 GiB` GPU prompt cache, DFlash2), wait for `/health`, and run a live `/v1/chat/completions` smoke test.
 
@@ -65,6 +65,7 @@ On a `64 GB` CMP 170HX, the `14.81 GiB` target weights, `0.48 GiB` DFlash2 draft
 | **`6 × 256K` `int8` KV** | `PARALLEL=6 CONTEXT=262144 ./start.sh restart` | `6 × 256K` (`4.60 GiB`/stream) | `16.0 GiB` |
 | **`16 × 128K` `int8` KV** | `PARALLEL=16 CONTEXT=131072 ./start.sh restart` | `16 × 128K` (`2.57 GiB`/stream) | `4.4 GiB` |
 | **`8 × 128K` `int8` KV** | `PARALLEL=8 CONTEXT=131072 ./start.sh restart` | `8 × 128K` (`2.57 GiB`/stream) | `16.0 GiB` |
+| **`1 × 1M` `int8` KV** | `PARALLEL=1 CONTEXT=1048576 PROMPT_CACHE_GIB=32 ./start.sh restart` | `1 × 1,048,576` (`~16.8 GiB` KV) | `~25-32 GiB` |
 
 On `80 GB` unlocked CMP 170HX / A100 cards, `~57 GiB` remains after weights and scratch — supporting higher concurrency (e.g. `PARALLEL=12 CONTEXT=262144` in `int8` KV, or `KV_DTYPE=bf16 PARALLEL=6 CONTEXT=262144` in lossless `BF16` KV) with larger GPU prompt cache headroom.
 
@@ -133,6 +134,35 @@ Measured with default `8 × 256K` `int8` KV, `DFlash2` ON, `PROMPT_CACHE_GIB=0` 
 
 </details>
 
+<details>
+<summary><b>Opt-In <code>MODEL_PRESET=v103</code> + <code>patches/0014</code>–<code>0019</code> (<code>FITQ v1.0.3-selfcalib</code> + <code>WiSE70-BF16</code> <code>B=16</code>, <code>180 W</code> &amp; <code>250 W</code>)</b></summary>
+
+`patches/0014`–`0019` add compact `TOK=16` direct-from-sW MoE (`TF_FITQ_TOK16_MIN`), `block_size <= 16` / `layers <= 8` DFlash2 CUDA support with adaptive `S=1` windowing and shared-round `K` capping (`TF_INKLING2_DFLASH2_SHARED_MAX_K`), batched `loop_round` CUDA step graphs + mixed-code `attn_multi` `rot_256_8` fusion + TC router in `loop_round`, and bit-exact fused `router_topk_selfplan_t16` for `2..16` rows. Related upstream TensorFold PRs: [`ashhart/TensorFold#7633`](https://github.com/ashhart/TensorFold/pull/7633) and [`ashhart/TensorFold#7634`](https://github.com/ashhart/TensorFold/pull/7634).
+
+Default checkpoints remain Morrowmake's pinned FITQ `4.70 bpw` + `6.00 bpw` DFlash2. To opt into the `FITQ v1.0.3` self-calibrated target ([`cambash23/Inkling-2-Mini-FITQ-4.70bpw-v103-selfcalib`](https://huggingface.co/cambash23/Inkling-2-Mini-FITQ-4.70bpw-v103-selfcalib), Apache-2.0) and 5-layer `B=16` `WiSE-FT` 70/30 drafter ([`cambash23/Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16`](https://huggingface.co/cambash23/Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16), Apache-2.0, distilled from Inco AI's base using [`shanedertrain/photon-forge`](https://github.com/shanedertrain/photon-forge)):
+
+```bash
+MODEL_PRESET=v103 PARALLEL=16 CONTEXT=131072 ./start.sh restart
+```
+
+Measured solo-chassis on FF-unlocked CMP 170HX (`80 GiB` `122 SM` `1728 MHz` HBM and `64 GiB` `128 SM` `1458 MHz` HBM, `T=0`, `int8` KV, `TF_INKLING2_DFLASH2_SHARED_MAX_K=7`):
+
+| Workload (`MODEL_PRESET=v103`) | `180 W` `64 GiB` (`0014`–`0019`) | `180 W` `80 GiB` (`0014`–`0019`) | `250 W` Ref `80 GiB` (`0014`–`0017`) |
+|---|---:|---:|---:|
+| **`c=1` (`8×256K`)** struct / code / prose | `398.4 / 280.7 / 237.0` | **`421.7 / 296.6 / 256.1`** | `445.3 / 320.7 / 292.4` |
+| **`c=4` (`8×256K`)** struct / code / prose | `849.0 / 441.2 / 480.9` | **`889.7 / 479.2 / 518.0`** | `956.2 / 507.7 / 529.7` |
+| **`c=8` (`8×256K`)** struct / code / prose | **`1,363.4 / 709.5 / 755.8`** | **`1,337.2`** (`1,448` pk) `/ 753.3 / 800.1` | `1,505.6 / 806.9 / 790.6` |
+| **`c=16` (`16×128K`)** struct / code / prose | fits `59.9 GiB` | **`1,785.1`** (`1,875.2` pk) `/ 954.5 / 1,066.3` | `1,830.2` (`1,852` pk) `/ 1,090.1 / 1,140.3` |
+| **Prefill `4K` / `32K`** | **`9,471 / 9,157`** | `8,590 / 8,163` | `10,984 / 10,501` (`11,269 / 11,021` on `64 GiB`) |
+| **`1M` context (`PROMPT_CACHE_GIB=32`)** | `1×1M` PASS (`78.5` dec) | `100%` needle PASS (`94.3` dec @ `1M`, `127.0` @ `524K`) | `170.6` dec / `2,957` pf @ `524K` (`2×1M`) |
+| **`Easy-54` coding suite (`conc=8`, `low`)** | — | **`54 / 54`** in **`89.5 s`** (`36.19 tasks/min`, `+19.4%`) | `CORE6`: **`5/6`** (`37/38` tests, `207.0 tok/s` e2e) |
+
+Parity & quality gates (`8/8 PASS`): `100%` bit-exact `TF_INKLING2_FUSE_ROUTER_PLAN=0/1` token parity; `0` failures across all concurrent cells.
+
+Credits for the `v103` checkpoints, evaluation methodology, and kernel work: **Morrowmake** (`fitq v1.0.3`, CMP 170HX TensorFold stack), **Ash Hart & TensorFold contributors**, **Thinking Machines Lab**, **Inco AI**, **Wortsman et al.** (`WiSE-FT`), **Mia's AI Lab (`@MiaAI_lab`)**, **0xSero / Sybil Solutions**, **`lotar/inkling-2-mini-rtx`** (`Easy-54`/`CORE6` coding-agent benchmark methodology), and the **CMP 170HX unlock community**.
+
+</details>
+
 ---
 
 ## Configuration & Environment Overrides
@@ -153,7 +183,9 @@ All settings live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `1` | VRAM reserve in GiB |
 | `TENSORFOLD_API_KEY` | *(unset)* | Optional bearer token for the API (passed into container by name only) |
 | `HF_TOKEN` | *(unset)* | Optional Hugging Face token for `scripts/fetch.sh` |
+| `MODEL_PRESET` | `default` | `default` (Morrowmake `4.70 bpw` + `6.00 bpw` B=8) or `v103` (`v1.0.3-selfcalib` + `WiSE70-BF16` B=16) |
 | `MODEL_DIR` / `DRAFTER_DIR` | `$HOME/models/hf/...` | Local checkpoint directories |
+| `TF_INKLING2_DFLASH2_SHARED_MAX_K` | *(auto; `7` in `v103`)* | Cap shared-round draft tokens (`1..15`) for high-concurrency `B=16` serving |
 
 Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native serve` after the defaults.
 
@@ -163,5 +195,5 @@ Extra CLI arguments passed to `./start.sh` are appended to `tensorfold-native se
 
 - [`start.sh`](start.sh) / [`stop.sh`](stop.sh) — Container lifecycle, pre-flight checks, smoke test, and graceful shutdown
 - [`scripts/`](scripts/) — [`config.sh`](scripts/config.sh), [`prepare.sh`](scripts/prepare.sh), [`fetch.sh`](scripts/fetch.sh), [`banner.sh`](scripts/banner.sh)
-- [`patches/`](patches/) — `0001`–`0007` bit-exact upstream patches + `0008`–`0013` FITQ, `--kv-cache int8`, gated kernel, zero-shadow-cache prefill, and `sm_80` decode optimization patches (`rowdot_warp`, `dec_q16w8`, parallel `gate_down_tc16`)
+- [`patches/`](patches/) — `0001`–`0007` bit-exact upstream patches, `0008`–`0013` FITQ / `--kv-cache int8` / zero-shadow-cache prefill / `sm_80` decode optimizations, and `0014`–`0019` `TOK=16` MoE / `B=16` DFlash2 / `loop_round` CUDA graphs + mixed-code `attn_multi` / bit-exact fused `router_topk_selfplan_t16`
 - **Licence:** Apache License 2.0 (`Copyright 2026 Morrowmake`, see [`LICENSE`](LICENSE)).

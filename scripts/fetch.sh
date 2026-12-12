@@ -14,7 +14,11 @@ if [[ "${1:-}" == drafter ]]; then
   DIR="${2:-$DRAFTER_DIR}"
   REPO="$DRAFTER_REPO"
   REV="$DRAFTER_REV"
-  FILES=(config.json LICENSE NOTICE README.md "$DRAFTER_FILE")
+  if [[ "$DRAFTER_FILE" == *.fitq ]]; then
+    FILES=(config.json LICENSE NOTICE README.md "$DRAFTER_FILE")
+  else
+    FILES=(config.json LICENSE README.md "$DRAFTER_FILE")
+  fi
 else
   DIR="${1:-$MODEL_DIR}"
   REPO="$MODEL_REPO"

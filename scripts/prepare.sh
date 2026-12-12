@@ -192,17 +192,25 @@ if [[ "$DRAFTS" == 1 ]]; then
   [[ -s "$DRAFTER_DIR/$DRAFTER_FILE" && -s "$DRAFTER_DIR/config.json" ]] ||
     die "$DRAFTER_DIR holds no DFlash2 draft model (config.json, $DRAFTER_FILE): scripts/fetch.sh drafter, set DRAFTER_DIR, or DRAFTS=0"
   DCHECK_PY='
-import json, os, sys
+import json, os, struct, sys
 d, fname = sys.argv[1], sys.argv[2]
 c = json.load(open(os.path.join(d, "config.json")))
 df = c.get("dflash_config") or sys.exit("no dflash_config")
-if df.get("target_layer_ids") != [5, 23, 41, 48] or df.get("block_size") != 8:
+if df.get("target_layer_ids") != [5, 23, 41, 48] or df.get("block_size") not in (8, 16):
     sys.exit("unexpected Inkling-2-Mini dflash_config")
 fpath = os.path.join(d, fname)
-with open(fpath, "rb") as fh:
-    magic = fh.read(4)
-if magic != b"FITQ":
-    sys.exit("%s magic is %r, expected b\"FITQ\"" % (fname, magic))'
+fsize = os.path.getsize(fpath)
+if fname.endswith(".safetensors"):
+    with open(fpath, "rb") as fh:
+        hdr_len = struct.unpack("<Q", fh.read(8))[0]
+        if hdr_len == 0 or 8 + hdr_len >= fsize:
+            sys.exit("%s invalid safetensors header length %d" % (fname, hdr_len))
+        json.loads(fh.read(hdr_len))
+else:
+    with open(fpath, "rb") as fh:
+        magic = fh.read(4)
+    if magic != b"FITQ":
+        sys.exit("%s magic is %r, expected b\"FITQ\"" % (fname, magic))'
   dinfo=$(python3 -I -c "$DCHECK_PY" "$DRAFTER_DIR" "$DRAFTER_FILE" 2>&1) || die "DFlash2 drafter check failed: $dinfo"
   log "DFlash2 draft OK: $DRAFTER_DIR ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
 fi

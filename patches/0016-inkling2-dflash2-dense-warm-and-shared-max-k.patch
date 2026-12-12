@@ -1,0 +1,131 @@
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index 0d6684e..e498004 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -112,6 +112,7 @@ pub const Drafted = struct {
+         m.speculate_early = false;
+         m.allocate_shared_drafts = true;
+         m.drafts = @min(d.depth, if (target.exact_width > 1) target.exact_width - 1 else 0);
++        if (d.shared_cap > 0) m.shared_mtp_cap = d.shared_cap;
+         m.mtp_step_ms = d.step_ms;
+         m.fixed_draft_block = d.fixed_block;
+         m.draft_prior = d.prior;
+diff --git a/zig/src/core/lanes/drafter.zig b/zig/src/core/lanes/drafter.zig
+index 3cb2b1f..88673f6 100644
+--- a/zig/src/core/lanes/drafter.zig
++++ b/zig/src/core/lanes/drafter.zig
+@@ -12,6 +12,7 @@ pub const Facts = struct {
+     fixed_block: bool = false, // every positive depth runs the same block pass
+     limit_shared_drafts: bool = false, // retain the depth rule's head-step price before reserving shared rows
+     depth: u32, // drafts a round at most
++    shared_cap: u32 = 0, // optional cap on drafts a stream chains in a shared round (0: off)
+     step_ms: f64, // one more draft's cost (timed at load); the rule prices a round as forward(rows) + step_ms x drafts
+     prior: []const f64 = &.{}, // acceptance by depth until a stream has its own
+     plain_guard: bool = true, // plain rounds compete with drafted depths (the rule may choose no drafts)
+diff --git a/zig/src/families/inkling2/cuda_dflash2.zig b/zig/src/families/inkling2/cuda_dflash2.zig
+index d9939f2..1f69011 100644
+--- a/zig/src/families/inkling2/cuda_dflash2.zig
++++ b/zig/src/families/inkling2/cuda_dflash2.zig
+@@ -23,7 +23,7 @@ const KitTables = dfs.KitTables;
+ const max_streams = dfs.max_streams;
+ const absorb_rows = dfs.absorb_rows;
+ const max_context: u64 = 1_048_576;
+-const draft_prior = [_]f64{ 0.88, 0.83, 0.79, 0.76, 0.73, 0.70, 0.67, 0.64, 0.61, 0.58, 0.55, 0.52, 0.49, 0.46, 0.43 };
++const draft_prior = [_]f64{ 0.88, 0.82, 0.84, 0.85, 0.86, 0.86, 0.86, 0.86, 0.85, 0.85, 0.84, 0.84, 0.83, 0.82, 0.81 };
+ const GraphKind = enum(u64) { block = 1, absorb = 2 };
+ 
+ pub const isDFlash2Dir = dfw.isDFlash2Dir;
+@@ -60,7 +60,7 @@ pub const Drafter = struct {
+     tbls: KitTables = .{},
+     graphs: cuda.step_graph.Cache(GraphKind, "inkling2_dflash2") = .{},
+     entries: std.AutoHashMapUnmanaged(*Stream, *Entry) = .empty,
+-    costs: [8]lanes.config.Cost = undefined,
++    costs: [19]lanes.config.Cost = undefined,
+     costs_n: usize = 0,
+     step_ms: f64 = 0,
+ 
+@@ -118,11 +118,17 @@ pub const Drafter = struct {
+             .tbls = planned.tbls,
+         };
+         try out.warm();
+-        const w1 = if (out.costs_n > 0) out.costs[0].ms else 0;
+-        const w8 = if (out.costs_n > 3) out.costs[3].ms else 0;
++        var w1: f64 = 0;
++        var w8: f64 = 0;
++        var w16: f64 = 0;
++        for (out.costs[0..out.costs_n]) |c| {
++            if (c.width == 1) w1 = c.ms;
++            if (c.width == 8) w8 = c.ms;
++            if (c.width == 16) w16 = c.ms;
++        }
+         const w_last = if (out.costs_n > 0) out.costs[out.costs_n - 1] else lanes.config.Cost{ .width = 0, .ms = 0 };
+-        std.log.info("inkling2_loop DFlash2 CUDA: loaded {s} (lin={s}, block={d}, w1={d:.2}ms, w8={d:.2}ms, w{d}={d:.2}ms, block={d:.2}ms)", .{
+-            dir, out.weights.code_name, out.weights.config.block, w1, w8, w_last.width, w_last.ms, out.step_ms * @as(f64, @floatFromInt(out.weights.config.block - 1)),
++        std.log.info("inkling2_loop DFlash2 CUDA: loaded {s} (lin={s}, block={d}, w1={d:.2}ms, w8={d:.2}ms, w16={d:.2}ms, w{d}={d:.2}ms, block={d:.2}ms)", .{
++            dir, out.weights.code_name, out.weights.config.block, w1, w8, w16, w_last.width, w_last.ms, out.step_ms * @as(f64, @floatFromInt(out.weights.config.block - 1)),
+         });
+         return out;
+     }
+@@ -228,6 +234,7 @@ pub const Drafter = struct {
+         return .{
+             .fixed_block = true,
+             .depth = @intCast(dfo.maxDraftK(out.weights.config.block - 1)),
++            .shared_cap = dfo.sharedMaxK(dfo.maxDraftK(out.weights.config.block - 1)),
+             .step_ms = out.step_ms,
+             .prior = draft_prior[0..dfo.maxDraftK(out.weights.config.block - 1)],
+             .plain_guard = engine.longctxOptOn(),
+@@ -363,7 +370,7 @@ pub const Drafter = struct {
+         const d_k = dfo.maxDraftK(out.weights.config.block - 1);
+         const cap_s_k: usize = (engine.round_rows / S) -| 1;
+         const d_eff = @min(d_k, cap_s_k);
+-        const slots: usize = if (S == 1) d_eff else if (max_depth <= 3) @min(@as(usize, 3), d_eff) else if (max_depth <= 7 and d_eff > 7) 7 else d_eff;
++        const slots: usize = if (S == 1) d_eff else if (max_depth <= 3) @min(@as(usize, 3), d_eff) else if (max_depth <= 7 and d_eff > 7) 7 else if (max_depth <= 11 and d_eff > 11) 11 else d_eff;
+         const block_eff = slots + 1;
+         const n = S * block_eff;
+ 
+@@ -506,7 +513,7 @@ pub const Drafter = struct {
+         try out.target.reset(out.s);
+         try out.target.forward(out.kernels, out.s, ids[0..warm_rows], 0, 0, warm_rows, false);
+         try out.s.synchronize();
+-        const widths = [_]usize{ 1, 2, 4, 8, 16, 32, 64, 128 };
++        const widths = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 64, 128 };
+         out.costs_n = 0;
+         for (widths) |rows| {
+             if (rows > out.target.context) break;
+diff --git a/zig/src/families/inkling2/dflash2_ops.zig b/zig/src/families/inkling2/dflash2_ops.zig
+index aa23c3f..9fadbd6 100644
+--- a/zig/src/families/inkling2/dflash2_ops.zig
++++ b/zig/src/families/inkling2/dflash2_ops.zig
+@@ -311,6 +311,17 @@ pub fn maxDraftK(default_depth: usize) usize {
+     return default_depth;
+ }
+ 
++var cached_shared_max_k: ?u32 = null;
++pub fn sharedMaxK(default_depth: usize) u32 {
++    const raw = cached_shared_max_k orelse blk: {
++        const v = @import("sys").environment.read(u32, "TF_INKLING2_DFLASH2_SHARED_MAX_K", 0) catch 0;
++        cached_shared_max_k = v;
++        break :blk v;
++    };
++    if (raw > 0) return @intCast(@min(@as(usize, raw), default_depth));
++    return 0;
++}
++
+ pub fn attendP5(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, streams: u64, part: u64, out: u64, layer: usize, rows: usize, block: usize, window: u32, ring: u32, part_chunks: usize, scale: f32) !void {
+     if (block > 16 or rows % block != 0) return attendOpt(k, s, q, kb, vb, streams, part, out, layer, rows, block, window, ring, part_chunks, scale, true);
+     var a: cuda.Args = .{};
+diff --git a/zig/src/platform/environment_fitq.zig b/zig/src/platform/environment_fitq.zig
+index 1708681..047ceaf 100644
+--- a/zig/src/platform/environment_fitq.zig
++++ b/zig/src/platform/environment_fitq.zig
+@@ -14,6 +14,7 @@ pub const rules = [_]env.Rule{
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .scope = .cuda, .kind = .u32, .forms = "whole rows (default 128; largest row count sent to rowdot_warp instead of rowdot_tiles, 0 uses stock rowdot_tiles for every 32+ row call)" },
+     .{ .name = "TF_INKLING2_GD16_TILE", .scope = .cuda, .kind = .u32, .only = &.{ 0, 8, 16 }, .forms = "0, 8 or 16 (default 8; parallel grid.y gate_down_tc16 row tile size, 0 uses stock sequential 16-row loop)" },
+     .{ .name = "TF_INKLING2_DFLASH2_MAX_K", .scope = .cuda, .kind = .u32, .forms = "0=auto (block-1) or max draft tokens 1..15" },
++    .{ .name = "TF_INKLING2_DFLASH2_SHARED_MAX_K", .scope = .cuda, .kind = .u32, .forms = "0=auto (same as MAX_K) or shared-round max draft tokens 1..15" },
+     .{ .name = "TF_FITQ_TOK16_MIN", .scope = .cuda, .kind = .u32, .forms = "0=off or min rows (default 2; uses compact TOK=16 direct-from-sW MoE kernels)" },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
+ };
+-- 
+2.56.1
+

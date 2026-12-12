@@ -1,0 +1,594 @@
+diff --git a/zig/kernels/cuda/inkling2/dflash2.cu b/zig/kernels/cuda/inkling2/dflash2.cu
+index 985ced2..fa9851f 100644
+--- a/zig/kernels/cuda/inkling2/dflash2.cu
++++ b/zig/kernels/cuda/inkling2/dflash2.cu
+@@ -15,8 +15,8 @@ constexpr int kPart = 132;
+ constexpr int kTopK = 16;
+ 
+ struct StreamDesc {
+-    const uint16_t* k_ring[5];
+-    const uint16_t* v_ring[5];
++    const uint16_t* k_ring[8];
++    const uint16_t* v_ring[8];
+     uint32_t anchor;
+     uint32_t from;
+     uint32_t lo;
+diff --git a/zig/kernels/cuda/inkling2/dflash2_p5.cuh b/zig/kernels/cuda/inkling2/dflash2_p5.cuh
+index 2876710..0394ba0 100644
+--- a/zig/kernels/cuda/inkling2/dflash2_p5.cuh
++++ b/zig/kernels/cuda/inkling2/dflash2_p5.cuh
+@@ -14,11 +14,12 @@ __device__ __forceinline__ uint32_t df2Pack(uint16_t lo, uint16_t hi) {
+     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+ }
+ 
++template <int NW>
+ __device__ __forceinline__ void loadKvTileP5(uint16_t* ks, uint16_t* vs, const uint16_t* __restrict__ K_ring,
+                                              const uint16_t* __restrict__ V_ring, const uint16_t* __restrict__ KB,
+                                              const uint16_t* __restrict__ VB, const StreamDesc& st, int s, int kh,
+                                              int block, uint32_t ring, uint32_t base, uint32_t last) {
+-    for (int e = static_cast<int>(threadIdx.x); e < 32 * (kD / 8); e += 64) {
++    for (int e = static_cast<int>(threadIdx.x); e < 32 * (kD / 8); e += NW * 32) {
+         const int ki = e >> 4;
+         const int pc = e & 15;
+         const int col = pc * 8;
+@@ -39,8 +40,9 @@ __device__ __forceinline__ void loadKvTileP5(uint16_t* ks, uint16_t* vs, const u
+ 
+ }  // namespace ink2_df2
+ 
+-// TC m16n8k16 GQA 4:1 DFlash2 attention: 2 warps cover 32 (row, head) pairs, direct BF16 out when part_chunks == 1.
+-extern "C" __global__ void __launch_bounds__(64) tf_ink2_df2_attend_p5(
++// TC m16n8k16 GQA 4:1 DFlash2 attention: NW warps cover NW*16 (row, head) pairs (NW=2 -> block<=8, NW=4 -> block<=16).
++template <int NW>
++__device__ __forceinline__ void attendP5Body(
+     const uint16_t* __restrict__ Q, const uint16_t* __restrict__ KB, const uint16_t* __restrict__ VB,
+     const ink2_df2::StreamDesc* __restrict__ streams, float* __restrict__ part, uint16_t* __restrict__ out,
+     int layer, int rows, int block, uint32_t window, uint32_t ring, int part_chunks, float scale) {
+@@ -87,7 +89,7 @@ extern "C" __global__ void __launch_bounds__(64) tf_ink2_df2_attend_p5(
+         }
+     }
+ 
+-    loadKvTileP5(ks_s[0], vs_s[0], K_ring, V_ring, KB, VB, st, s, kh, block, ring, first, last);
++    loadKvTileP5<NW>(ks_s[0], vs_s[0], K_ring, V_ring, KB, VB, st, s, kh, block, ring, first, last);
+ 
+     float O[16][4];
+     float m[2] = {-CUDART_INF_F, -CUDART_INF_F};
+@@ -103,7 +105,7 @@ extern "C" __global__ void __launch_bounds__(64) tf_ink2_df2_attend_p5(
+         const int cur = static_cast<int>((base - first) >> 5) & 1;
+         const bool has_next = base + 32u < last;
+         if (has_next) {
+-            loadKvTileP5(ks_s[cur ^ 1], vs_s[cur ^ 1], K_ring, V_ring, KB, VB, st, s, kh, block, ring, base + 32u, last);
++            loadKvTileP5<NW>(ks_s[cur ^ 1], vs_s[cur ^ 1], K_ring, V_ring, KB, VB, st, s, kh, block, ring, base + 32u, last);
+             tf_common::cp_wait<1>();
+         } else {
+             tf_common::cp_wait<0>();
+@@ -199,6 +201,20 @@ extern "C" __global__ void __launch_bounds__(64) tf_ink2_df2_attend_p5(
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(64) tf_ink2_df2_attend_p5(
++    const uint16_t* __restrict__ Q, const uint16_t* __restrict__ KB, const uint16_t* __restrict__ VB,
++    const ink2_df2::StreamDesc* __restrict__ streams, float* __restrict__ part, uint16_t* __restrict__ out,
++    int layer, int rows, int block, uint32_t window, uint32_t ring, int part_chunks, float scale) {
++    attendP5Body<2>(Q, KB, VB, streams, part, out, layer, rows, block, window, ring, part_chunks, scale);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tf_ink2_df2_attend_p5_b16(
++    const uint16_t* __restrict__ Q, const uint16_t* __restrict__ KB, const uint16_t* __restrict__ VB,
++    const ink2_df2::StreamDesc* __restrict__ streams, float* __restrict__ part, uint16_t* __restrict__ out,
++    int layer, int rows, int block, uint32_t window, uint32_t ring, int part_chunks, float scale) {
++    attendP5Body<4>(Q, KB, VB, streams, part, out, layer, rows, block, window, ring, part_chunks, scale);
++}
++
+ // Phase-5 parallel DFlash2 selector walk: 8 warps score candidates in parallel with bit-exact chunk reduction order.
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_df2_walk_p5(
+     const float* __restrict__ UV, const uint32_t* __restrict__ UI, const uint16_t* __restrict__ H,
+diff --git a/zig/src/families/inkling2/cuda_dflash2.zig b/zig/src/families/inkling2/cuda_dflash2.zig
+index d2603b5..d9939f2 100644
+--- a/zig/src/families/inkling2/cuda_dflash2.zig
++++ b/zig/src/families/inkling2/cuda_dflash2.zig
+@@ -23,19 +23,19 @@ const KitTables = dfs.KitTables;
+ const max_streams = dfs.max_streams;
+ const absorb_rows = dfs.absorb_rows;
+ const max_context: u64 = 1_048_576;
+-const draft_prior = [_]f64{ 0.85, 0.80, 0.76, 0.72, 0.68, 0.65, 0.62 };
++const draft_prior = [_]f64{ 0.88, 0.83, 0.79, 0.76, 0.73, 0.70, 0.67, 0.64, 0.61, 0.58, 0.55, 0.52, 0.49, 0.46, 0.43 };
+ const GraphKind = enum(u64) { block = 1, absorb = 2 };
+ 
+ pub const isDFlash2Dir = dfw.isDFlash2Dir;
+ 
+ comptime {
+-    if (max_streams * dfw.depth > engine.round_rows) {
+-        @compileError("DFlash2 max batched draft rows exceed loop_engine.round_rows");
++    if (dfw.max_block_size > engine.window_rows) {
++        @compileError("DFlash2 max_block_size exceeds loop_engine.window_rows");
+     }
+ }
+ 
+-pub fn streamBytes() usize {
+-    return dfw.layers_n * 2 * dfw.ring_size * dfw.kv_width * 2;
++pub fn streamBytes(n_layers: usize) usize {
++    return n_layers * 2 * dfw.ring_size * dfw.kv_width * 2;
+ }
+ 
+ fn chunkBucket(chunks: usize) usize {
+@@ -122,7 +122,7 @@ pub const Drafter = struct {
+         const w8 = if (out.costs_n > 3) out.costs[3].ms else 0;
+         const w_last = if (out.costs_n > 0) out.costs[out.costs_n - 1] else lanes.config.Cost{ .width = 0, .ms = 0 };
+         std.log.info("inkling2_loop DFlash2 CUDA: loaded {s} (lin={s}, block={d}, w1={d:.2}ms, w8={d:.2}ms, w{d}={d:.2}ms, block={d:.2}ms)", .{
+-            dir, out.weights.code_name, out.weights.config.block, w1, w8, w_last.width, w_last.ms, out.step_ms * @as(f64, @floatFromInt(dfw.depth)),
++            dir, out.weights.code_name, out.weights.config.block, w1, w8, w_last.width, w_last.ms, out.step_ms * @as(f64, @floatFromInt(out.weights.config.block - 1)),
+         });
+         return out;
+     }
+@@ -154,7 +154,7 @@ pub const Drafter = struct {
+             out.target.reserve_stride = 0;
+             out.target.reserve_decode_splitk = false;
+         }
+-        var ids: [dfw.block_size]u32 = undefined;
++        var ids: [dfw.max_block_size]u32 = undefined;
+         for (&ids, 0..) |*id, i| id.* = @intCast(1000 + i);
+         const attn_k = @import("kernels.zig");
+         const cap_s = attn_k.slotsFor(attn_k.Layer.global(@intCast(out.target.context)), out.target.context);
+@@ -174,7 +174,7 @@ pub const Drafter = struct {
+                 }
+             }
+             out.target.reserve_decode_splitk = engine.longctxOptOn();
+-            for (1..dfw.block_size + 1) |rows| {
++            for (1..out.weights.config.block + 1) |rows| {
+                 if (rows > out.target.context) break;
+                 for (0..2) |_| {
+                     try out.target.reset(out.s);
+@@ -183,18 +183,18 @@ pub const Drafter = struct {
+             }
+         }
+         if (engine.longctxOptOn()) {
+-            var entry = try Entry.init(out.d);
++            var entry = try Entry.init(out.d, out.weights.config.layers);
+             defer entry.deinit();
+             var desc: dfo.StreamDesc = .{ .k_ring = undefined, .v_ring = undefined, .anchor = 0, .from = 0, .lo = 0, .retained = 0 };
+-            for (0..dfw.layers_n) |i| { desc.k_ring[i] = entry.k[i].ptr; desc.v_ring[i] = entry.v[i].ptr; }
+-            var blk_ids: [dfw.block_size]u32 = @splat(out.weights.config.mask);
++            for (0..out.weights.config.layers) |i| { desc.k_ring[i] = entry.k[i].ptr; desc.v_ring[i] = entry.v[i].ptr; }
++            var blk_ids: [dfw.max_block_size]u32 = @splat(out.weights.config.mask);
+             blk_ids[0] = 2;
+-            var seq_host: [dfw.block_size]u32 = undefined;
+-            const d_k = dfo.maxDraftK(dfw.depth);
++            var seq_host: [dfw.max_block_size]u32 = undefined;
++            const d_k = dfo.maxDraftK(out.weights.config.block - 1);
+             for ([_]usize{ 1, dfw.max_chunks }) |pc| for (0..2) |_| {
+                 try out.runBlock(1, d_k + 1, d_k, pc, blk_ids[0 .. d_k + 1], &.{0}, &.{desc}, seq_host[0 .. d_k + 1]);
+             };
+-            for (1..dfw.block_size + 1) |rows| for (0..2) |_| {
++            for (1..out.weights.config.block + 1) |rows| for (0..2) |_| {
+                 try out.absorbRows(&entry, out.target.s.taps, 0, rows);
+             };
+             try out.s.synchronize();
+@@ -227,12 +227,12 @@ pub const Drafter = struct {
+         const out = cast(ptr);
+         return .{
+             .fixed_block = true,
+-            .depth = @intCast(dfo.maxDraftK(dfw.depth)),
++            .depth = @intCast(dfo.maxDraftK(out.weights.config.block - 1)),
+             .step_ms = out.step_ms,
+-            .prior = &draft_prior,
++            .prior = draft_prior[0..dfo.maxDraftK(out.weights.config.block - 1)],
+             .plain_guard = engine.longctxOptOn(),
+             .batched = true,
+-            .stream_bytes = streamBytes(),
++            .stream_bytes = streamBytes(out.weights.config.layers),
+             .window_costs = out.costs[0..out.costs_n],
+         };
+     }
+@@ -250,7 +250,7 @@ pub const Drafter = struct {
+         if (out.entries.count() >= max_streams) return error.Inkling2TooManyStreams;
+         const entry = try out.gpa.create(Entry);
+         errdefer out.gpa.destroy(entry);
+-        entry.* = try Entry.init(out.d);
++        entry.* = try Entry.init(out.d, out.weights.config.layers);
+         errdefer entry.deinit();
+         try out.entries.put(out.gpa, stream, entry);
+     }
+@@ -270,16 +270,16 @@ pub const Drafter = struct {
+         const sc = &out.scratch;
+         try out.runLin(out.weights.fc, out.tbls.fc, taps_ptr, rows, sc.fcx);
+         try dfo.norm16(k, out.s, sc.fcx, out.weights.hidden_norm, sc.hctx, rows, dfw.hidden, c.eps);
+-        for (out.weights.layers, out.tbls.layers, 0..) |layer, lt, i| {
++        for (out.weights.layers[0..out.weights.config.layers], out.tbls.layers[0..out.weights.config.layers], 0..) |layer, lt, i| {
+             try out.runLin(layer.ctx_kv, lt.ctx_kv, sc.hctx, rows, sc.ckv);
+             try dfo.ctxKvIndirect(k, out.s, sc.ckv, layer.k_norm, sc.streams, i, rows, @intCast(dfw.ring_size), c.eps, c.theta);
+         }
+     }
+ 
+     fn absorbRows(out: *Drafter, entry: *const Entry, taps_ptr: u64, start: u64, rows: usize) !void {
+-        if (engine.decodeGraphOn() and engine.longctxOptOn() and rows <= dfw.block_size) {
++        if (engine.decodeGraphOn() and engine.longctxOptOn() and rows <= out.weights.config.block) {
+             var desc: dfo.StreamDesc = .{ .k_ring = undefined, .v_ring = undefined, .anchor = @intCast(start), .from = 0, .lo = 0, .retained = 0 };
+-            for (0..dfw.layers_n) |i| {
++            for (0..out.weights.config.layers) |i| {
+                 desc.k_ring[i] = entry.k[i].ptr;
+                 desc.v_ring[i] = entry.v[i].ptr;
+             }
+@@ -301,7 +301,7 @@ pub const Drafter = struct {
+         const sc = &out.scratch;
+         try out.runLin(out.weights.fc, out.tbls.fc, taps_ptr, rows, sc.fcx);
+         try dfo.norm16(k, out.s, sc.fcx, out.weights.hidden_norm, sc.hctx, rows, dfw.hidden, c.eps);
+-        for (out.weights.layers, out.tbls.layers, 0..) |layer, lt, i| {
++        for (out.weights.layers[0..out.weights.config.layers], out.tbls.layers[0..out.weights.config.layers], 0..) |layer, lt, i| {
+             try out.runLin(layer.ctx_kv, lt.ctx_kv, sc.hctx, rows, sc.ckv);
+             try dfo.ctxKv(k, out.s, sc.ckv, layer.k_norm, entry.k[i].ptr, entry.v[i].ptr, rows, @intCast(start), @intCast(dfw.ring_size), c.eps, c.theta);
+         }
+@@ -318,7 +318,7 @@ pub const Drafter = struct {
+     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
+         const out = cast(ptr);
+         const row_bytes = dfw.taps_n * dfw.hidden * 2;
+-        const keep_window: u64 = dfw.window_size + dfw.block_size;
++        const keep_window: u64 = dfw.window_size + out.weights.config.block;
+         for (items) |item| {
+             const entry = out.entries.get(item.stream) orelse return error.DraftStreamUnknown;
+             const f = item.features;
+@@ -356,16 +356,18 @@ pub const Drafter = struct {
+         const c = &out.weights.config;
+         var max_depth: usize = 0;
+         for (items) |item| {
+-            if (item.lanes != null or item.depth == 0 or item.depth > dfw.depth or item.position == 0 or item.pending >= dfw.padded_vocab)
++            if (item.lanes != null or item.depth == 0 or item.depth > c.block - 1 or item.position == 0 or item.pending >= dfw.padded_vocab)
+                 return error.DFlash2HoldGeometry;
+             max_depth = @max(max_depth, item.depth);
+         }
+-        const d_k = dfo.maxDraftK(dfw.depth);
+-        const slots: usize = if (S == 1) d_k else if (max_depth <= 3) @min(@as(usize, 3), d_k) else d_k;
++        const d_k = dfo.maxDraftK(out.weights.config.block - 1);
++        const cap_s_k: usize = (engine.round_rows / S) -| 1;
++        const d_eff = @min(d_k, cap_s_k);
++        const slots: usize = if (S == 1) d_eff else if (max_depth <= 3) @min(@as(usize, 3), d_eff) else if (max_depth <= 7 and d_eff > 7) 7 else d_eff;
+         const block_eff = slots + 1;
+         const n = S * block_eff;
+ 
+-        var ids: [max_streams * dfw.block_size]u32 = undefined;
++        var ids: [engine.round_rows]u32 = undefined;
+         var pos0: [max_streams]u32 = undefined;
+         var descs: [max_streams]dfo.StreamDesc = undefined;
+         var max_chunks: usize = 1;
+@@ -381,21 +383,22 @@ pub const Drafter = struct {
+             const chunks: usize = (@as(usize, retained) + block_eff + dfo.chunk_size - 1) / dfo.chunk_size;
+             max_chunks = @max(max_chunks, chunks);
+             var desc: dfo.StreamDesc = .{ .k_ring = undefined, .v_ring = undefined, .anchor = @intCast(anchor), .from = @intCast(entry.from), .lo = @intCast(lo), .retained = retained };
+-            for (0..dfw.layers_n) |i| {
++            for (0..out.weights.config.layers) |i| {
+                 desc.k_ring[i] = entry.k[i].ptr;
+                 desc.v_ring[i] = entry.v[i].ptr;
+             }
+             descs[s] = desc;
+         }
+-        var seq_host: [max_streams * dfw.block_size]u32 = undefined;
++        var seq_host: [engine.round_rows]u32 = undefined;
+         try out.runBlock(S, block_eff, slots, max_chunks, ids[0..n], pos0[0..S], descs[0..S], seq_host[0..n]);
+         for (items, 0..) |item, s| {
+             const entry = out.entries.get(item.stream).?;
+-            for (seq_host[s * block_eff + 1 ..][0..item.depth], entry.held[0..item.depth]) |tok, *dst| {
++            const take = @min(item.depth, slots);
++            for (seq_host[s * block_eff + 1 ..][0..take], entry.held[0..take]) |tok, *dst| {
+                 if (tok >= dfw.valid_vocab) return error.DraftNonfinite;
+                 dst.* = tok;
+             }
+-            entry.count = item.depth;
++            entry.count = take;
+         }
+     }
+ 
+@@ -410,7 +413,7 @@ pub const Drafter = struct {
+         const p5 = engine.p5OptOn();
+         if (p5) try dfo.widenNormP5(k, out.s, sc.emb_bf16, sc.resid, out.weights.layers[0].in_norm, sc.x, n, dfw.hidden, c.eps) else try dfo.widenBf16(k, out.s, sc.emb_bf16, sc.resid, n * dfw.hidden);
+         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, dfw.head_dim));
+-        for (out.weights.layers, out.tbls.layers, 0..) |layer, lt, i| {
++        for (out.weights.layers[0..out.weights.config.layers], out.tbls.layers[0..out.weights.config.layers], 0..) |layer, lt, i| {
+             if (!p5) try dfo.norm(k, out.s, sc.resid, sc.yc, layer.in_norm, sc.x, n, dfw.hidden, c.eps, i > 0);
+             try out.runLin(layer.attn_conv_proj, lt.attn_conv_proj, sc.x, n, sc.dyn);
+             try dfo.conv(k, out.s, sc.x, sc.dyn, layer.attn_conv_base, sc.xc, n, dfw.hidden, block_eff, dfw.conv_groups, 0);
+@@ -427,7 +430,7 @@ pub const Drafter = struct {
+             try out.runLin(layer.gu, lt.gu, sc.xc, n, sc.gu);
+             try dfo.siluMulGu(k, out.s, sc.gu, sc.act, n, dfw.intermediate);
+             try out.runLin(layer.down, lt.down, sc.act, n, sc.y);
+-            const nxt_norm = if (i + 1 < out.weights.layers.len) out.weights.layers[i + 1].in_norm else out.weights.norm;
++            const nxt_norm = if (i + 1 < out.weights.config.layers) out.weights.layers[i + 1].in_norm else out.weights.norm;
+             if (p5) try dfo.conv1NormP5(k, out.s, sc.y, sc.dyn, layer.mlp_conv_base, sc.resid, nxt_norm, sc.x, n, dfw.hidden, block_eff, dfw.conv_groups, c.eps) else try dfo.conv(k, out.s, sc.y, sc.dyn, layer.mlp_conv_base, sc.yc, n, dfw.hidden, block_eff, dfw.conv_groups, 1);
+         }
+         if (!p5) try dfo.norm(k, out.s, sc.resid, sc.yc, out.weights.norm, sc.x, n, dfw.hidden, c.eps, true);
+@@ -508,7 +511,7 @@ pub const Drafter = struct {
+         for (widths) |rows| {
+             if (rows > out.target.context) break;
+             const heads = @min(rows, engine.window_rows);
+-            const rec = rows > 1 and rows <= dfw.block_size;
++            const rec = rows > 1 and rows <= out.weights.config.block;
+             const tries: usize = if (rows <= engine.window_rows) 4 else 2;
+             var ms: f64 = 0;
+             for (0..tries) |attempt| {
+@@ -532,18 +535,18 @@ pub const Drafter = struct {
+             out.costs_n += 1;
+         }
+         try out.target.reset(out.s);
+-        var entry = try Entry.init(out.d);
++        var entry = try Entry.init(out.d, out.weights.config.layers);
+         defer entry.deinit();
+         var desc: dfo.StreamDesc = .{ .k_ring = undefined, .v_ring = undefined, .anchor = 0, .from = 0, .lo = 0, .retained = 0 };
+-        for (0..dfw.layers_n) |i| {
++        for (0..out.weights.config.layers) |i| {
+             desc.k_ring[i] = entry.k[i].ptr;
+             desc.v_ring[i] = entry.v[i].ptr;
+         }
+-        var blk_ids: [dfw.block_size]u32 = @splat(out.weights.config.mask);
++        var blk_ids: [dfw.max_block_size]u32 = @splat(out.weights.config.mask);
+         blk_ids[0] = 2;
+-        var seq_host: [dfw.block_size]u32 = undefined;
++        var seq_host: [dfw.max_block_size]u32 = undefined;
+         var block_ms: f64 = 0;
+-        const d_k = dfo.maxDraftK(dfw.depth);
++        const d_k = dfo.maxDraftK(out.weights.config.block - 1);
+         for (0..4) |attempt| {
+             const t0 = nowMs();
+             try out.runBlock(1, d_k + 1, d_k, 1, blk_ids[0 .. d_k + 1], &.{0}, &.{desc}, seq_host[0 .. d_k + 1]);
+@@ -564,7 +567,7 @@ pub const Drafter = struct {
+ };
+ 
+ test "CUDA DFlash2 stream byte accounting and chunk bucketing" {
+-    try std.testing.expectEqual(@as(usize, 5 * 2 * 2176 * 1024 * 2), streamBytes());
++    try std.testing.expectEqual(@as(usize, 5 * 2 * 2176 * 1024 * 2), streamBytes(5));
+     try std.testing.expectEqual(@as(usize, 1), chunkBucket(1));
+     try std.testing.expectEqual(@as(usize, 4), chunkBucket(3));
+     try std.testing.expectEqual(dfw.max_chunks, chunkBucket(9));
+diff --git a/zig/src/families/inkling2/dflash2_fitq_cuda.zig b/zig/src/families/inkling2/dflash2_fitq_cuda.zig
+index 101d241..7da6346 100644
+--- a/zig/src/families/inkling2/dflash2_fitq_cuda.zig
++++ b/zig/src/families/inkling2/dflash2_fitq_cuda.zig
+@@ -217,7 +217,7 @@ pub fn loadFitq(
+             return std.fmt.bufPrint(buf, "layers.{d}.{s}", .{ layer, suf });
+         }
+     }.at;
+-    for (0..dfw.layers_n) |i| {
++    for (0..config.layers) |i| {
+         const qm = try u.matrix(try nm(&b, i, "self_attn.q_proj.weight"), dfw.query_width, dfw.hidden);
+         const km = try u.matrix(try nm(&b, i, "self_attn.k_proj.weight"), dfw.kv_width, dfw.hidden);
+         const vm = try u.matrix(try nm(&b, i, "self_attn.v_proj.weight"), dfw.kv_width, dfw.hidden);
+diff --git a/zig/src/families/inkling2/dflash2_ops.zig b/zig/src/families/inkling2/dflash2_ops.zig
+index 789e3db..aa23c3f 100644
+--- a/zig/src/families/inkling2/dflash2_ops.zig
++++ b/zig/src/families/inkling2/dflash2_ops.zig
+@@ -12,8 +12,8 @@ pub const topk_parts: usize = 32;
+ 
+ /// Per-stream attention descriptor matching ink2_df2::StreamDesc in dflash2.cu.
+ pub const StreamDesc = extern struct {
+-    k_ring: [5]u64,
+-    v_ring: [5]u64,
++    k_ring: [8]u64,
++    v_ring: [8]u64,
+     anchor: u32,
+     from: u32,
+     lo: u32,
+@@ -35,6 +35,7 @@ pub const Kernels = struct {
+     attend: cuda.Function,
+     attend_fast: cuda.Function,
+     attend_p5: cuda.Function,
++    attend_p5_b16: cuda.Function,
+     attend_merge: cuda.Function,
+     silu_mul_gu: cuda.Function,
+     take_draft: cuda.Function,
+@@ -63,6 +64,7 @@ pub const Kernels = struct {
+             .attend = try mod.function("tf_ink2_df2_attend"),
+             .attend_fast = try mod.function("tf_ink2_df2_attend_fast"),
+             .attend_p5 = try mod.function("tf_ink2_df2_attend_p5"),
++            .attend_p5_b16 = try mod.function("tf_ink2_df2_attend_p5_b16"),
+             .attend_merge = try mod.function("tf_ink2_df2_attend_merge"),
+             .silu_mul_gu = try mod.function("tf_ink2_df2_silu_mul_gu"),
+             .take_draft = try mod.function("tf_ink2_df2_take_draft"),
+@@ -298,12 +300,19 @@ pub fn topk16Opt(k: *const Kernels, s: cuda.Stream, logits: u64, part_vals: u64,
+     try go(k.topk16_merge, s, .{ .x = @intCast(rows) }, 256, &m);
+ }
+ 
++var cached_max_k: ?u32 = null;
+ pub fn maxDraftK(default_depth: usize) usize {
++    const raw = cached_max_k orelse blk: {
++        const v = @import("sys").environment.read(u32, "TF_INKLING2_DFLASH2_MAX_K", 0) catch 0;
++        cached_max_k = v;
++        break :blk v;
++    };
++    if (raw > 0) return @min(@as(usize, raw), default_depth);
+     return default_depth;
+ }
+ 
+ pub fn attendP5(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, streams: u64, part: u64, out: u64, layer: usize, rows: usize, block: usize, window: u32, ring: u32, part_chunks: usize, scale: f32) !void {
+-    if (block > 8 or rows % block != 0) return attendOpt(k, s, q, kb, vb, streams, part, out, layer, rows, block, window, ring, part_chunks, scale, true);
++    if (block > 16 or rows % block != 0) return attendOpt(k, s, q, kb, vb, streams, part, out, layer, rows, block, window, ring, part_chunks, scale, true);
+     var a: cuda.Args = .{};
+     a.add(q);
+     a.add(kb);
+@@ -318,7 +327,9 @@ pub fn attendP5(k: *const Kernels, s: cuda.Stream, q: u64, kb: u64, vb: u64, str
+     a.add(ring);
+     a.add(ci(part_chunks));
+     a.add(scale);
+-    try go(k.attend_p5, s, .{ .x = kv_heads, .y = @intCast(rows / block), .z = @intCast(part_chunks) }, 64, &a);
++    const fn_p5 = if (block <= 8) k.attend_p5 else k.attend_p5_b16;
++    const th_p5: u32 = if (block <= 8) 64 else 128;
++    try go(fn_p5, s, .{ .x = kv_heads, .y = @intCast(rows / block), .z = @intCast(part_chunks) }, th_p5, &a);
+     if (part_chunks > 1) {
+         var m: cuda.Args = .{};
+         m.add(part);
+@@ -369,11 +380,11 @@ pub fn walk(k: *const Kernels, s: cuda.Stream, vals: u64, ids: u64, hid: u64, pr
+ }
+ 
+ test "DFlash2 CUDA StreamDesc ABI matches dflash2.cu" {
+-    try std.testing.expectEqual(@as(usize, 96), @sizeOf(StreamDesc));
++    try std.testing.expectEqual(@as(usize, 144), @sizeOf(StreamDesc));
+     try std.testing.expectEqual(@as(usize, 0), @offsetOf(StreamDesc, "k_ring"));
+-    try std.testing.expectEqual(@as(usize, 40), @offsetOf(StreamDesc, "v_ring"));
+-    try std.testing.expectEqual(@as(usize, 80), @offsetOf(StreamDesc, "anchor"));
+-    try std.testing.expectEqual(@as(usize, 84), @offsetOf(StreamDesc, "from"));
+-    try std.testing.expectEqual(@as(usize, 88), @offsetOf(StreamDesc, "lo"));
+-    try std.testing.expectEqual(@as(usize, 92), @offsetOf(StreamDesc, "retained"));
++    try std.testing.expectEqual(@as(usize, 64), @offsetOf(StreamDesc, "v_ring"));
++    try std.testing.expectEqual(@as(usize, 128), @offsetOf(StreamDesc, "anchor"));
++    try std.testing.expectEqual(@as(usize, 132), @offsetOf(StreamDesc, "from"));
++    try std.testing.expectEqual(@as(usize, 136), @offsetOf(StreamDesc, "lo"));
++    try std.testing.expectEqual(@as(usize, 140), @offsetOf(StreamDesc, "retained"));
+ }
+diff --git a/zig/src/families/inkling2/dflash2_state_cuda.zig b/zig/src/families/inkling2/dflash2_state_cuda.zig
+index 7edfcb9..9998784 100644
+--- a/zig/src/families/inkling2/dflash2_state_cuda.zig
++++ b/zig/src/families/inkling2/dflash2_state_cuda.zig
+@@ -12,22 +12,23 @@ pub const max_streams = engine.max_slots;
+ pub const absorb_rows: usize = 256;
+ 
+ pub const Entry = struct {
+-    k: [dfw.layers_n]DeviceBuffer,
+-    v: [dfw.layers_n]DeviceBuffer,
++    k: [dfw.max_layers]DeviceBuffer,
++    v: [dfw.max_layers]DeviceBuffer,
++    n_layers: usize = dfw.layers_n,
+     from: u64 = 0,
+     end: u64 = 0,
+-    held: [dfw.depth]u32 = @splat(0),
++    held: [dfw.max_depth]u32 = @splat(0),
+     count: usize = 0,
+ 
+-    pub fn init(d: *const cuda.Driver) !Entry {
++    pub fn init(d: *const cuda.Driver, n_layers: usize) !Entry {
+         const bytes = dfw.ring_size * dfw.kv_width * 2;
+-        var e: Entry = .{ .k = undefined, .v = undefined };
++        var e: Entry = .{ .k = undefined, .v = undefined, .n_layers = n_layers };
+         var made: usize = 0;
+         errdefer for (0..made) |i| {
+             e.k[i].free();
+             e.v[i].free();
+         };
+-        for (0..dfw.layers_n) |i| {
++        for (0..n_layers) |i| {
+             e.k[i] = try DeviceBuffer.alloc(d, bytes);
+             e.v[i] = DeviceBuffer.alloc(d, bytes) catch |err| {
+                 e.k[i].free();
+@@ -39,7 +40,7 @@ pub const Entry = struct {
+     }
+ 
+     pub fn deinit(e: *Entry) void {
+-        for (0..dfw.layers_n) |i| {
++        for (0..e.n_layers) |i| {
+             e.k[i].free();
+             e.v[i].free();
+         }
+@@ -100,7 +101,7 @@ pub const Scratch = struct {
+         if (w.is_fitq) return 0;
+         var partial: usize = maxPartBytes(lane, absorb_rows, w.fc.bf16);
+         partial = @max(partial, maxPartBytes(lane, drafts, w.hidden_proj.bf16));
+-        for (w.layers) |l| {
++        for (w.layers[0..w.config.layers]) |l| {
+             partial = @max(partial, maxPartBytes(lane, absorb_rows, l.ctx_kv.bf16));
+             for ([_]cuda.qmmf.Weight{ l.qkv.bf16, l.o.bf16, l.gu.bf16, l.down.bf16, l.attn_conv_proj.bf16, l.mlp_conv_proj.bf16 }) |wt| {
+                 partial = @max(partial, maxPartBytes(lane, batch, wt));
+@@ -112,8 +113,8 @@ pub const Scratch = struct {
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, lane: *const cuda.qmmf.Lane, w: *const dfw.Weights, need_exact_logits: bool) !Scratch {
+         var sc: Scratch = .{};
+         errdefer sc.deinit(gpa);
+-        const batch = max_streams * dfw.block_size;
+-        const drafts = max_streams * dfw.depth;
++        const batch = engine.round_rows;
++        const drafts = engine.round_rows;
+         const partial = qmmfPartBytes(lane, w, batch, drafts);
+         sc.ids = try sc.alloc(gpa, d, batch * 4);
+         sc.pos0 = try sc.alloc(gpa, d, max_streams * 4);
+@@ -169,7 +170,7 @@ pub const LayerTbls = struct {
+ pub const KitTables = struct {
+     fc: ?usize = null,
+     hidden_proj: ?usize = null,
+-    layers: [dfw.layers_n]LayerTbls = @splat(.{}),
++    layers: [dfw.max_layers]LayerTbls = @splat(.{}),
+ 
+     fn pushLin(gpa: std.mem.Allocator, calls: *std.ArrayList(fd.Call), lin: dfw.Linear, out: u64, max_r: u32) !?usize {
+         return switch (lin) {
+@@ -186,13 +187,13 @@ pub const KitTables = struct {
+         var tbls: KitTables = .{};
+         var calls: std.ArrayList(fd.Call) = .empty;
+         defer calls.deinit(gpa);
+-        const cap: u32 = @intCast(@max(absorb_rows, max_streams * dfw.block_size));
+-        const batch_cap: u32 = @intCast(max_streams * dfw.block_size);
+-        const draft_cap: u32 = @intCast(max_streams * dfw.depth);
++        const cap: u32 = @intCast(@max(absorb_rows, engine.round_rows));
++        const batch_cap: u32 = @intCast(engine.round_rows);
++        const draft_cap: u32 = @intCast(engine.round_rows);
+         if (weights.is_fitq) {
+             tbls.fc = try pushLin(gpa, &calls, weights.fc, scratch.fcx, @intCast(absorb_rows));
+             tbls.hidden_proj = try pushLin(gpa, &calls, weights.hidden_proj, scratch.hid, draft_cap);
+-            for (weights.layers, &tbls.layers) |l, *lt| {
++            for (weights.layers[0..weights.config.layers], tbls.layers[0..weights.config.layers]) |l, *lt| {
+                 lt.ctx_kv = try pushLin(gpa, &calls, l.ctx_kv, scratch.ckv, @intCast(absorb_rows));
+                 lt.qkv = try pushLin(gpa, &calls, l.qkv, scratch.qkv, batch_cap);
+                 lt.o = try pushLin(gpa, &calls, l.o, scratch.y, batch_cap);
+diff --git a/zig/src/families/inkling2/dflash2_weights.zig b/zig/src/families/inkling2/dflash2_weights.zig
+index ff3041b..577e0b8 100644
+--- a/zig/src/families/inkling2/dflash2_weights.zig
++++ b/zig/src/families/inkling2/dflash2_weights.zig
+@@ -37,6 +37,7 @@ pub const Linear = union(enum) {
+ pub const hidden: usize = 2304;
+ pub const taps_n: usize = 4;
+ pub const layers_n: usize = 5;
++pub const max_layers: usize = 8;
+ pub const q_heads: usize = 32;
+ pub const kv_heads: usize = 8;
+ pub const head_dim: usize = 128;
+@@ -47,10 +48,12 @@ pub const conv_group_size: usize = 16;
+ pub const conv_groups: usize = hidden / conv_group_size;
+ pub const dyn_width: usize = 4 * conv_groups;
+ pub const block_size: usize = 8;
++pub const max_block_size: usize = 16;
+ pub const depth: usize = block_size - 1;
++pub const max_depth: usize = max_block_size - 1;
+ pub const window_size: usize = 2048;
+-pub const ring_size: usize = std.mem.alignForward(usize, window_size + block_size, 128);
+-pub const max_chunks: usize = (window_size + block_size + 127) / 128;
++pub const ring_size: usize = std.mem.alignForward(usize, window_size + max_block_size, 128);
++pub const max_chunks: usize = (window_size + max_block_size + 127) / 128;
+ pub const rank: usize = 256;
+ pub const top_k: usize = 16;
+ pub const padded_vocab: usize = 201024;
+@@ -131,9 +134,9 @@ pub const Config = struct {
+         if ((try readNum.of(root, "head_dim")) != head_dim or
+             (try readNum.of(root, "vocab_size")) != padded_vocab or
+             (try readNum.of(dc, "conv_kernel_size")) != 2 or
+-            c.layers != layers_n or c.heads != q_heads or c.kv_heads != kv_heads or
++            (c.layers == 0 or c.layers > max_layers) or c.heads != q_heads or c.kv_heads != kv_heads or
+             c.hidden != hidden or c.ffn != intermediate or c.window != window_size or
+-            c.block != block_size or c.rank != rank or c.top_k != top_k or
++            (c.block < 2 or c.block > max_block_size) or c.rank != rank or c.top_k != top_k or
+             c.conv_group_size != conv_group_size or c.mask >= padded_vocab or
+             !std.mem.eql(u32, &c.taps, &taps))
+             return error.UnsupportedDFlash2Config;
+@@ -182,7 +185,7 @@ pub const Weights = struct {
+     hidden_proj: Linear,
+     pred_cb: u64,
+     succ_cb: u64,
+-    layers: [layers_n]Layer,
++    layers: [max_layers]Layer,
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+ 
+     pub fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
+@@ -277,7 +280,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []co
+     w.hidden_proj = try l.packJoined(&.{.{ .name = "candidate_selector.hidden_projection.weight", .rows = rank }}, hidden);
+     w.pred_cb = try l.raw("candidate_selector.predecessor_codebook", &.{ padded_vocab, rank });
+     w.succ_cb = try l.raw("candidate_selector.successor_codebook", &.{ padded_vocab, rank });
+-    for (0..layers_n) |i| {
++    for (0..config.layers) |i| {
+         var b: [128]u8 = undefined;
+         const n = struct {
+             fn at(buf: []u8, layer: usize, s: []const u8) ![]const u8 {
+diff --git a/zig/src/platform/environment_fitq.zig b/zig/src/platform/environment_fitq.zig
+index c1cc7d1..1708681 100644
+--- a/zig/src/platform/environment_fitq.zig
++++ b/zig/src/platform/environment_fitq.zig
+@@ -13,6 +13,7 @@ pub const rules = [_]env.Rule{
+     .{ .name = "TF_FITQ_DEC_Q16W8", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 1 uses 16-row-slice 8-warp q16w8 decode for unsplit plain8/t6 at 17..64 rows, 0 uses stock decode)" },
+     .{ .name = "TF_INKLING2_ROWDOT_WARP_MAX", .scope = .cuda, .kind = .u32, .forms = "whole rows (default 128; largest row count sent to rowdot_warp instead of rowdot_tiles, 0 uses stock rowdot_tiles for every 32+ row call)" },
+     .{ .name = "TF_INKLING2_GD16_TILE", .scope = .cuda, .kind = .u32, .only = &.{ 0, 8, 16 }, .forms = "0, 8 or 16 (default 8; parallel grid.y gate_down_tc16 row tile size, 0 uses stock sequential 16-row loop)" },
++    .{ .name = "TF_INKLING2_DFLASH2_MAX_K", .scope = .cuda, .kind = .u32, .forms = "0=auto (block-1) or max draft tokens 1..15" },
+     .{ .name = "TF_FITQ_TOK16_MIN", .scope = .cuda, .kind = .u32, .forms = "0=off or min rows (default 2; uses compact TOK=16 direct-from-sW MoE kernels)" },
+     .{ .name = "TF_INKLING_PROMPT_FAST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 uses standard exp2f 32-key prompt attention instead of 64-key fast-ex2 prompt attention)" },
+ };
+-- 
+2.56.1
+

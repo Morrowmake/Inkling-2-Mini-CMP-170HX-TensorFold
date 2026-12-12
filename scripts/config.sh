@@ -20,13 +20,48 @@ if [[ -f .env ]]; then
 fi
 unset _line _key _value
 
+# Checkpoint preset: "default" (Morrowmake FITQ 4.70 bpw + FITQ 6.00 bpw DFlash2 B=8)
+# or "v103" (FITQ v1.0.3-selfcalib 4.70 bpw + WiSE70-BF16 5L DFlash2 B=16).
+MODEL_PRESET="${MODEL_PRESET:-default}"
+case "$MODEL_PRESET" in
+  default)
+    _DEF_MODEL_REPO="Morrowmake/Inkling-2-Mini-FITQ-4.70bpw-Morrowmake"
+    _DEF_MODEL_DIR="$HOME/models/hf/Inkling-2-Mini-FITQ-4.70bpw"
+    _DEF_MODEL_LABEL="Inkling-2-Mini (FITQ 4.70 bpw)"
+    _DEF_MODEL_FILE="Inkling-2-Mini-FITQ-4.70bpw-Morrowmake.fitq"
+    _DEF_MODEL_SHA256="67a75a4c9c4ee2aab679fe1f2a107a815f22bd65a647bfd1c53951f13a0713be"
+    _DEF_DRAFTER_REPO="Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake"
+    _DEF_DRAFTER_DIR="$HOME/models/hf/Inkling-2-Mini-DFlash2-FITQ-6.00bpw"
+    _DEF_DRAFTER_FILE="Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake.fitq"
+    _DEF_DRAFTER_SHA256="942a53764d880b814fb580e489b775b8f4a48681c24842ae89c12ea96e34b6c7"
+    _DEF_WEIGHTS_GIB=17
+    ;;
+  v103)
+    _DEF_MODEL_REPO="cambash23/Inkling-2-Mini-FITQ-4.70bpw-v103-selfcalib"
+    _DEF_MODEL_DIR="$HOME/models/hf/Inkling-2-Mini-FITQ-4.70bpw-v103-selfcalib"
+    _DEF_MODEL_LABEL="Inkling-2-Mini (FITQ 4.70 bpw v1.0.3-selfcalib)"
+    _DEF_MODEL_FILE="model.fitq"
+    _DEF_MODEL_SHA256="7e7ee373d77805db89e92c12af469737b0168d892dbcde0c558fadc61e4d293f"
+    _DEF_DRAFTER_REPO="cambash23/Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16"
+    _DEF_DRAFTER_DIR="$HOME/models/hf/Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16"
+    _DEF_DRAFTER_FILE="model.safetensors"
+    _DEF_DRAFTER_SHA256="6f4d256044de7552b8ce22d58299e8a3747a162b379762b70f74090e5a691123"
+    _DEF_WEIGHTS_GIB=18
+    export TF_INKLING2_DFLASH2_SHARED_MAX_K="${TF_INKLING2_DFLASH2_SHARED_MAX_K:-7}"
+    ;;
+  *)
+    echo "unsupported MODEL_PRESET: $MODEL_PRESET (expected default or v103)" >&2
+    exit 1
+    ;;
+esac
+
 # Model checkpoint (mounted read-only at /models/ink).
-MODEL_REPO="${MODEL_REPO:-Morrowmake/Inkling-2-Mini-FITQ-4.70bpw-Morrowmake}"
+MODEL_REPO="${MODEL_REPO:-$_DEF_MODEL_REPO}"
 HF_REVISION="${HF_REVISION:-main}"
-MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Inkling-2-Mini-FITQ-4.70bpw}"
-MODEL_LABEL="${MODEL_LABEL:-Inkling-2-Mini (FITQ 4.70 bpw)}"
-MODEL_FILE="${MODEL_FILE:-Inkling-2-Mini-FITQ-4.70bpw-Morrowmake.fitq}"
-MODEL_SHA256="${MODEL_SHA256:-67a75a4c9c4ee2aab679fe1f2a107a815f22bd65a647bfd1c53951f13a0713be}"
+MODEL_DIR="${MODEL_DIR:-$_DEF_MODEL_DIR}"
+MODEL_LABEL="${MODEL_LABEL:-$_DEF_MODEL_LABEL}"
+MODEL_FILE="${MODEL_FILE:-$_DEF_MODEL_FILE}"
+MODEL_SHA256="${MODEL_SHA256:-$_DEF_MODEL_SHA256}"
 MODEL_MOUNT=/models/ink
 MODEL_FETCH="${MODEL_FETCH:-1}"
 QUANT_LABEL="FITQ 4.70 bpw (15.90 GB)"
@@ -34,11 +69,11 @@ CKPT_GIB=16
 
 # Standalone DFlash2 drafter (mounted read-only at /models/draft).
 DRAFTS="${DRAFTS:-1}"
-DRAFTER_REPO="${DRAFTER_REPO:-Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake}"
+DRAFTER_REPO="${DRAFTER_REPO:-$_DEF_DRAFTER_REPO}"
 DRAFTER_REV="${DRAFTER_REV:-main}"
-DRAFTER_DIR="${DRAFTER_DIR:-$HOME/models/hf/Inkling-2-Mini-DFlash2-FITQ-6.00bpw}"
-DRAFTER_FILE="${DRAFTER_FILE:-Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake.fitq}"
-DRAFTER_SHA256="${DRAFTER_SHA256:-942a53764d880b814fb580e489b775b8f4a48681c24842ae89c12ea96e34b6c7}"
+DRAFTER_DIR="${DRAFTER_DIR:-$_DEF_DRAFTER_DIR}"
+DRAFTER_FILE="${DRAFTER_FILE:-$_DEF_DRAFTER_FILE}"
+DRAFTER_SHA256="${DRAFTER_SHA256:-$_DEF_DRAFTER_SHA256}"
 DRAFTER_MOUNT=/models/draft
 DRAFTER_FETCH="${DRAFTER_FETCH:-1}"
 drafts_label() { if [[ "$DRAFTS" == 1 ]]; then echo DFlash2; else echo off; fi; }
@@ -104,9 +139,11 @@ PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-}"
 
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-1}"
 
-# 14.81 GiB target + 0.48 GiB DFlash2 + ~1.7 GiB CUDA/runtime scratch (~17 GiB; fused FITQ prefill uses 0 GiB shadow cache).
+# 14.81 GiB target + 0.48-0.92 GiB DFlash2 + ~1.7 GiB CUDA/runtime scratch (~17-18 GiB; fused FITQ prefill uses 0 GiB shadow cache).
 # Inkling-2-Mini KV cache bytes/token: bf16 = 32,768 B/tok, int8 = 16,896 B/tok + 256 MiB fixed rings per stream.
-WEIGHTS_GIB="${WEIGHTS_GIB:-17}"
+WEIGHTS_GIB="${WEIGHTS_GIB:-$_DEF_WEIGHTS_GIB}"
+unset _DEF_MODEL_REPO _DEF_MODEL_DIR _DEF_MODEL_LABEL _DEF_MODEL_FILE _DEF_MODEL_SHA256 \
+      _DEF_DRAFTER_REPO _DEF_DRAFTER_DIR _DEF_DRAFTER_FILE _DEF_DRAFTER_SHA256 _DEF_WEIGHTS_GIB
 kv_mib() {
   local ctx=${1:-$CONTEXT} per=32768
   [[ "$KV_DTYPE" == int8 ]] && per=16896
